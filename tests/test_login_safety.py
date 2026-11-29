@@ -1,4 +1,6 @@
 import json
+import runpy
+from contextlib import ExitStack
 import subprocess
 import sys
 import threading
@@ -145,7 +147,8 @@ class LoginSafetyTests(unittest.TestCase):
         with patch.object(login_helper, 'SAFETY_FILE', self.state), \
                 patch.object(login_helper, 'PAUSE_FILE', self.pause):
             self.assertEqual(login_helper._safety_cli(['reset-safety', '--manual-login-confirmed']), 0)
-            status = login_helper.login_status()
+            with patch.object(login_helper.time, 'time', return_value=101):
+                status = login_helper.login_status()
             self.assertFalse(status['blocked'])
             self.assertTrue(status['paused'])
             self.assertEqual(status['next_attempt_at'], 100 + login_helper.LOGIN_COOLDOWN_S)
@@ -206,6 +209,108 @@ class LoginSafetyTests(unittest.TestCase):
             self.assertEqual(login_helper.load_accounts(), {})
         self.assertNotIn('fictional-secret', '\n'.join(captured.output))
 
+    def test_confirmed_success_allows_next_game_but_never_same_game_again(self):
+        with patch.object(login_helper, 'SAFETY_FILE', self.state), \
+                patch.object(login_helper, 'PAUSE_FILE', self.pause):
+            self.assertEqual(login_helper._reserve_login_attempt('genshin', now=100000), '')
+            token = json.loads(self.state.read_text())['attempt_id']
+            self.assertTrue(login_helper._complete_login_attempt(
+                'genshin', token, success=True, proof='positive-screen-confirmed'))
+            self.assertTrue(login_helper._reserve_login_attempt('genshin', now=100001))
+            self.assertEqual(login_helper._reserve_login_attempt('starrail', now=100002), '')
+            next_token = json.loads(self.state.read_text())['attempt_id']
+            self.assertTrue(login_helper._complete_login_attempt(
+                'starrail', next_token, success=True, proof='positive-screen-confirmed'))
+            self.assertEqual(login_helper._reserve_login_attempt('zzz', now=100003), '')
+
+    def test_failed_or_unproven_success_retains_shared_cooldown(self):
+        with patch.object(login_helper, 'SAFETY_FILE', self.state), \
+                patch.object(login_helper, 'PAUSE_FILE', self.pause):
+            self.assertEqual(login_helper._reserve_login_attempt('genshin', now=100000), '')
+            token = json.loads(self.state.read_text())['attempt_id']
+            self.assertFalse(login_helper._complete_login_attempt('genshin', token, success=True, proof=''))
+            self.assertTrue(login_helper._reserve_login_attempt('starrail', now=100001))
+            self.assertTrue(login_helper._complete_login_attempt('genshin', token, success=False))
+            self.assertTrue(login_helper._reserve_login_attempt('starrail', now=100002))
+
+    def test_old_state_is_conservative_and_stale_receipt_cannot_release_new_attempt(self):
+        self.state.write_text(json.dumps({'last_attempt': 100000, 'last_game': 'genshin'}))
+        with patch.object(login_helper, 'SAFETY_FILE', self.state), \
+                patch.object(login_helper, 'PAUSE_FILE', self.pause):
+            self.assertTrue(login_helper._reserve_login_attempt('starrail', now=100001))
+            self.assertEqual(login_helper._reserve_login_attempt('starrail', now=200000), '')
+            self.assertFalse(login_helper._complete_login_attempt(
+                'starrail', 'stale-token', success=True, proof='positive-screen-confirmed'))
+            self.assertTrue(login_helper._reserve_login_attempt('zzz', now=200001))
+
+    def test_positive_session_evidence_rejects_empty_or_login_promotional_welcome(self):
+        self.assertEqual(login_helper._session_evidence([]), '')
+        self.assertEqual(login_helper._session_evidence([
+            {'text': '欢迎回来', 'score': 1}, {'text': '请输入密码', 'score': 1}
+        ]), '')
+        self.assertEqual(login_helper._session_evidence([{'text': '进入游戏', 'score': 1}]), '')
+        self.assertEqual(login_helper._session_evidence([{'text': 'UID:123456789', 'score': 1}]), 'uid')
+
+    def test_incomplete_success_schema_cannot_release_shared_budget(self):
+        self.state.write_text(json.dumps({'version': 2, 'last_attempt': 100000,
+                                        'last_game': 'genshin', 'last_outcome': 'success'}))
+        with patch.object(login_helper, 'SAFETY_FILE', self.state), \
+                patch.object(login_helper, 'PAUSE_FILE', self.pause):
+            self.assertTrue(login_helper._reserve_login_attempt('genshin', now=100001))
+            self.assertTrue(login_helper._reserve_login_attempt('starrail', now=100001))
+
+    def test_wrong_prefix_or_partial_common_tail_is_not_account_confirmation(self):
+        self.assertFalse(login_helper._account_ok('678901', '12345678901'))
+        self.assertFalse(login_helper._account_ok('99945678901', '12345678901'))
+        self.assertTrue(login_helper._account_ok('12345678901', '12345678901'))
+        self.assertTrue(login_helper._account_ok('123****8901', '12345678901'))
+
+    def test_explicit_ui_disable_overrides_legacy_environment_opt_in(self):
+        config = Path(self.temp.name) / 'config.yaml'
+        config.write_text('auto_login: false', encoding='utf-8')
+        with patch.dict(login_helper.os.environ, {'HOYO_ALLOW_AUTO_LOGIN': '1'}), \
+                patch.object(login_helper, '_CFG_FILE', config), \
+                patch.object(login_helper, 'SAFETY_FILE', self.state), \
+                patch.object(login_helper, 'PAUSE_FILE', self.pause):
+            self.assertFalse(login_helper.password_login_allowed())
+            self.assertFalse(login_helper.login_status()['configured_enabled'])
+
+    def test_legacy_and_custom_ocr_paths_are_resolved_without_starting_processes(self):
+        root = Path(self.temp.name) / 'custom-od'
+        runtime = root / '.env' / 'python' / 'python.exe'
+        runtime.parent.mkdir(parents=True)
+        runtime.touch()
+        with patch.dict(login_helper.os.environ, {'HOYO_ONEDRAGON_DIR': str(root)}):
+            self.assertEqual(login_helper._resolve_ocr_python(), runtime)
+            namespace = runpy.run_path(str(Path(login_helper.__file__).with_name('ocr_helper.py')))
+            self.assertEqual(Path(namespace['MODELS']), root / 'assets' / 'models' / 'onnx_ocr' / 'ppocrv6')
+        preferred = root / '.venv' / 'Scripts' / 'python.exe'
+        preferred.parent.mkdir(parents=True)
+        preferred.touch()
+        self.assertEqual(login_helper._resolve_ocr_python(root), preferred)
+
+    def test_split_uid_boxes_are_combined_only_when_adjacent(self):
+        label = {'text':'UID:','score':1,'x1':0,'x2':40,'y1':0,'y2':20}
+        digits = {'text':'123456789','score':1,'x1':44,'x2':140,'y1':0,'y2':20}
+        self.assertEqual(login_helper._session_evidence([label,digits]), 'uid')
+        digits['y1'], digits['y2'] = 80,100
+        self.assertEqual(login_helper._session_evidence([label,digits]), '')
+
+    def test_missing_optional_accounts_file_is_silent(self):
+        with patch.object(login_helper, 'ACCOUNTS_FILE', Path(self.temp.name)/'missing.yaml'), \
+                patch.object(login_helper.log, 'warning') as warning:
+            self.assertEqual(login_helper.load_accounts(), {})
+        warning.assert_not_called()
+
+    def test_cli_overrides_legacy_cp1252_output_to_utf8(self):
+        environment = dict(login_helper.os.environ, PYTHONIOENCODING='cp1252')
+        result = subprocess.run([sys.executable, '-c',
+            "import login_helper as h; print('自动登录状态')"],
+            cwd=Path(login_helper.__file__).parent, env=environment,
+            capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('自动登录状态', result.stdout.decode('utf-8'))
+
     def test_risk_dialog_is_recognized_before_form_entry(self):
         with patch.object(login_helper, 'SAFETY_FILE', self.state), \
                 patch.object(login_helper, 'PAUSE_FILE', self.pause), \
@@ -220,6 +325,144 @@ class LoginSafetyTests(unittest.TestCase):
             fill.assert_not_called()
             self.assertTrue(login_helper.login_status()['blocked'])
             self.assertNotIn('not-a-real-password', message)
+
+
+class FakeClock:
+    def __init__(self):
+        self.value = 0.0
+    def monotonic(self):
+        return self.value
+    def time(self):
+        return 100000 + self.value
+    def sleep(self, seconds):
+        self.value += max(0, seconds)
+
+
+class LoginFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.clock = FakeClock()
+        self.account_box = {'text': '请输入账号', 'score': 1, 'x1': 100, 'x2': 300, 'y1': 100, 'y2': 130}
+        self.password_box = {'text': '请输入密码', 'score': 1, 'x1': 100, 'x2': 300, 'y1': 200, 'y2': 230}
+        self.button = {'text': '进入游戏', 'score': 1, 'x1': 100, 'x2': 300, 'y1': 300, 'y2': 340}
+        self.form = [self.account_box, self.password_box, self.button]
+        self.world = [{'text': 'UID:123456789', 'score': 1}, {'text': '任务', 'score': 1}]
+        self.config = self.directory / 'config.yaml'
+        self.config.write_text('auto_login: true', encoding='utf-8')
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        patches = {
+            'SAFETY_FILE': self.directory / 'login_safety.json', 'PAUSE_FILE': self.directory / 'PAUSED',
+            '_CFG_FILE': self.config, 'SHOT_DIR': self.directory / 'shots',
+        }
+        for key, value in patches.items():
+            self.stack.enter_context(patch.object(login_helper, key, value))
+        self.stack.enter_context(patch.object(login_helper, 'load_accounts', return_value={
+            key: {'account': '12345678901', 'password': 'fictional-password'} for key in ('genshin','starrail','zzz')
+        }))
+        self.stack.enter_context(patch.object(login_helper.time, 'monotonic', self.clock.monotonic))
+        self.stack.enter_context(patch.object(login_helper.time, 'time', self.clock.time))
+        self.stack.enter_context(patch.object(login_helper.time, 'sleep', self.clock.sleep))
+        self.stack.enter_context(patch.object(login_helper, '_client_rect', return_value=(0,0,1920,1080)))
+        self.stack.enter_context(patch.object(login_helper, '_grab', return_value=(0,0,1920,1080)))
+        self.fill_account = self.stack.enter_context(patch.object(login_helper, '_fill_account', return_value=(True,self.form,self.account_box)))
+        self.fill_password = self.stack.enter_context(patch.object(login_helper, '_fill_password', return_value=(True,self.form)))
+        self.click = self.stack.enter_context(patch.object(login_helper, '_click_window', return_value=True))
+        self.ocr = Mock()
+        self.ocr.run.return_value = self.form
+
+    def test_successful_actual_login_path_releases_next_game_only_after_three_frames(self):
+        with patch.object(login_helper, '_ocr_safe', return_value=self.world):
+            ok, message = login_helper.try_login(1, 'genshin', '12345678901', 'fictional-password', self.ocr, max_wait_s=30)
+        self.assertTrue(ok, message)
+        self.assertEqual(self.click.call_count, 1)
+        self.assertEqual(login_helper._read_safety()['last_outcome'], 'success')
+        self.assertTrue(login_helper._reserve_login_attempt('genshin'))
+        self.assertEqual(login_helper._reserve_login_attempt('starrail'), '')
+
+    def test_empty_intermediate_frame_breaks_consecutive_success_and_keeps_shared_cooldown(self):
+        with patch.object(login_helper, '_ocr_safe', side_effect=[self.world,self.world,[],self.world,self.world]):
+            ok, _ = login_helper.try_login(1, 'genshin', '12345678901', 'fictional-password', self.ocr, max_wait_s=10)
+        self.assertFalse(ok)
+        self.assertEqual(self.click.call_count, 1)
+        self.assertEqual(login_helper._read_safety()['last_outcome'], 'failed')
+        self.assertTrue(login_helper._reserve_login_attempt('starrail'))
+
+    def test_pause_appearing_after_fill_prevents_any_submission(self):
+        def pause_after_fill(*_args, **_kwargs):
+            login_helper.PAUSE_FILE.write_text('explicit pause', encoding='utf-8')
+            return True, self.form
+        self.fill_password.side_effect = pause_after_fill
+        ok, _ = login_helper.try_login(1, 'genshin', '12345678901', 'fictional-password', self.ocr, max_wait_s=30)
+        self.assertFalse(ok)
+        self.click.assert_not_called()
+        self.assertTrue(login_helper.PAUSE_FILE.exists())
+
+    def test_ensure_session_keeps_one_game_alive_and_waits_for_world(self):
+        title = [dict(self.button), {'text': '123****8901，欢迎回来', 'score': 1}]
+        self.ocr.run.side_effect = [title,title,title,self.world,self.world,self.world]
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=False), \
+                patch.object(game_proc, 'close') as close, \
+                patch.object(login_helper.subprocess, 'Popen') as spawn, \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, 'try_login') as password_login:
+            ok, message = login_helper.ensure_session('genshin','YuanShen.exe',launch_cmd=['fictional.exe'],timeout_s=30)
+        self.assertTrue(ok, message)
+        self.assertEqual(spawn.call_count, 1)
+        close.assert_not_called()
+        password_login.assert_not_called()
+        self.assertEqual(self.click.call_count, 1)
+        self.assertFalse(login_helper.SAFETY_FILE.exists())
+
+    def test_sparse_authenticated_world_uses_one_menu_probe_then_positive_hud_confirmation(self):
+        sparse = [{'text':'UID:123456789','score':1}]
+        self.ocr.run.side_effect = [sparse,sparse,sparse,self.world,self.world,self.world]
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=True), \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, '_open_session_menu', return_value=True) as menu, \
+                patch.object(login_helper, 'try_login') as password_login:
+            ok, message = login_helper.ensure_session('genshin','YuanShen.exe',timeout_s=30)
+        self.assertTrue(ok,message)
+        menu.assert_called_once()
+        password_login.assert_not_called()
+
+    def test_sparse_menu_probe_requires_three_frames_after_an_empty_observation(self):
+        sparse = [{'text':'UID:123456789','score':1}]
+        self.ocr.run.side_effect = [sparse,sparse,[],sparse,sparse,self.world,self.world,self.world]
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=True), \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, '_open_session_menu', return_value=True) as menu, \
+                patch.object(login_helper, 'try_login') as password_login:
+            ok, message = login_helper.ensure_session('genshin','YuanShen.exe',timeout_s=30)
+        self.assertTrue(ok,message)
+        menu.assert_not_called()
+        password_login.assert_not_called()
+
+    def test_title_only_is_not_world_and_does_not_trigger_password_submission(self):
+        title = [dict(self.button), {'text': '123****8901，欢迎回来', 'score': 1}]
+        self.ocr.run.return_value = title
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=True), \
+                patch.object(game_proc, 'close') as close, \
+                patch.object(login_helper.subprocess, 'Popen') as spawn, \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, 'try_login') as password_login:
+            ok, _ = login_helper.ensure_session('genshin','YuanShen.exe',timeout_s=12)
+        self.assertFalse(ok)
+        close.assert_not_called()
+        spawn.assert_not_called()
+        password_login.assert_not_called()
+        self.assertLessEqual(self.click.call_count, 2)
+
 
 
 if __name__ == '__main__':

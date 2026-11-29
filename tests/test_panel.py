@@ -4,6 +4,7 @@ import json
 import threading
 import types
 import unittest
+import yaml
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,74 @@ from config_center import api
 
 
 class ConfigPrivacyTests(unittest.TestCase):
+    def test_global_toggle_reflects_legacy_environment_opt_in(self):
+        docs = {'ours': {'scheduler': {}, 'games': {}}, 'accounts': {}}
+        def load(fid): return {}, docs[fid], ''
+        state = {'enabled': True, 'configured_enabled': True, 'blocked': False,
+                 'paused': False, 'reason': '', 'next_attempt_at': 0}
+        with patch.object(api.R, 'load_doc', side_effect=load), patch.object(api, 'login_state', return_value=state):
+            response = api.accounts_get()
+        self.assertIs(response['configured_auto_login'], True)
+
+    def test_global_login_toggle_preserves_pause_risk_and_other_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            config = base / 'config'
+            logs = base / 'logs'
+            config.mkdir()
+            logs.mkdir()
+            path = config / 'daily_config.yaml'
+            path.write_text('auto_login: false\nscheduler:\n  daily_time: "07:30"\ngames:\n  genshin:\n    enabled: true\n', encoding='utf-8')
+            pause, risk = logs / 'PAUSED', config / 'login_safety.json'
+            pause.write_bytes(b'keep manual pause')
+            risk.write_bytes(b'{"blocked":true,"reason":"risk","last_attempt":123}')
+            entries = [registry._entry('ours', 'Settings', path, 'yaml', 'all')]
+            state = {'enabled': False, 'blocked': True, 'paused': True, 'reason': 'Manual action required'}
+            with patch.object(registry, '_BUILTIN', entries), patch.object(registry, '_discover', return_value=[]), \
+                    patch.object(registry, 'BASE', base), patch.object(registry, 'BACKUP_DIR', config / 'backup'), \
+                    patch.object(api, 'login_state', return_value=state), patch.object(api.subprocess, 'Popen') as start:
+                result = api.set_login_policy({'enabled': True})
+                saved = yaml.safe_load(path.read_text(encoding='utf-8'))
+                self.assertIs(saved['auto_login'], True)
+                self.assertEqual(saved['scheduler']['daily_time'], '07:30')
+                self.assertIs(saved['games']['genshin']['enabled'], True)
+                self.assertTrue(result['login']['blocked'])
+                self.assertTrue(result['login']['paused'])
+                api.set_login_policy({'enabled': False})
+                self.assertIs(yaml.safe_load(path.read_text(encoding='utf-8'))['auto_login'], False)
+                start.assert_not_called()
+            self.assertEqual(pause.read_bytes(), b'keep manual pause')
+            self.assertEqual(risk.read_bytes(), b'{"blocked":true,"reason":"risk","last_attempt":123}')
+
+    def test_global_login_toggle_rejects_truthy_strings_and_numbers(self):
+        with patch.object(api.R, 'save_ops') as save:
+            for value in ('true', 1, None):
+                with self.assertRaises(ValueError):
+                    api.set_login_policy({'enabled': value})
+        save.assert_not_called()
+
+    def test_account_status_distinguishes_missing_account_and_password(self):
+        docs = {'ours': {'auto_login': True, 'games': {}},
+                'accounts': {'genshin': {'account': '12345678901', 'password': 'dummy-password'},
+                             'starrail': {'account': '22345678901'}, 'zzz': {'password': 'another-dummy'}}}
+        def load(fid): return {}, docs[fid], ''
+        state = {'enabled': True, 'configured_enabled': True, 'blocked': False, 'paused': False,
+                 'reason': '', 'next_attempt_at': 0}
+        with patch.object(api.R, 'load_doc', side_effect=load), patch.object(api, 'login_state', return_value=state):
+            response = api.accounts_get()
+        by_game = {g['game']: g for g in response['games']}
+        self.assertEqual(by_game['genshin']['missing_credentials'], [])
+        self.assertEqual(by_game['starrail']['missing_credentials'], ['密码'])
+        self.assertEqual(by_game['zzz']['missing_credentials'], ['账号'])
+        self.assertIn('已就绪', by_game['genshin']['login_reason'])
+        self.assertNotIn('dummy-password', json.dumps(response))
+        self.assertNotIn('12345678901', json.dumps(response))
+
+    def test_per_game_account_permission_is_saved_as_boolean(self):
+        with patch.object(api.R, 'save_ops', return_value={'ok': True}) as save:
+            api.accounts_save({'genshin': {'auto_login': True}})
+        self.assertEqual(save.call_args.args[1], [{'op': 'set', 'path': 'genshin.auto_login', 'value': True}])
+
     def test_fresh_install_api_contract_needs_no_password_or_config_creation(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -111,6 +180,13 @@ class LocalRequestTests(unittest.TestCase):
                                                         'Content-Type': 'application/json'}, '{}')
         self.assertEqual(status, 403)
         save.assert_not_called()
+
+    def test_login_policy_endpoint_accepts_explicit_boolean(self):
+        with patch.object(api, 'set_login_policy', return_value={'ok': True, 'configured_auto_login': True}) as save:
+            status, body = self.request('POST', '/api/login/policy', {'Content-Type': 'application/json'}, '{"enabled":true}')
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(body)['configured_auto_login'], True)
+        save.assert_called_once_with({'enabled': True})
 
     def test_rebinding_host_cannot_read_local_api(self):
         status, _ = self.request('GET', '/api/job', {'Host': 'untrusted.example'})

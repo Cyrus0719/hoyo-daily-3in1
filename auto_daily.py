@@ -321,9 +321,33 @@ def _log_tool_updates():
 def main(argv=None):
     setup_log()
     args = list(sys.argv[1:] if argv is None else argv)
+    parsed = _parse_args(args)
     # 纯预览无需锁，也不写注册表、同步计划任务、联网查更新。
-    if "--dry-run" in args or "-n" in args:
+    if parsed.dry_run:
         return _main_inner(args)
+    if PAUSE_FILE.exists():
+        return _main_inner(args)
+    try:
+        reason = _automation_block_reason("")
+    except Exception:
+        reason = "无法可靠读取登录保护状态，已停止本轮运行"
+    if reason:
+        log.error("本轮已停止：%s", reason)
+        return 3
+    try:
+        cfg = load_config()
+    except (ValueError, OSError) as exc:
+        log.error("配置无法使用：%s", exc)
+        return 2
+    if _needs_admin_for_login(parsed, cfg):
+        import elevation
+        if not elevation.is_admin():
+            # 先提升整个执行体，再拿锁。低权限父进程不可占着锁等子进程。
+            log.info("自动登录需要管理员权限，将请求一次 UAC；取消后本次停止")
+            code = elevation.relaunch_elevated(Path(__file__).resolve(), args, cwd=BASE)
+            if code == 3:
+                log.warning("管理员执行已停止或未获授权，本次不会继续启动游戏")
+            return code
     try:
         if not _acquire_single_instance_lock():
             log.warning("已有 auto_daily 实例在运行，本次退出")
@@ -336,6 +360,18 @@ def main(argv=None):
     finally:
         if _INSTANCE_LOCK is not None:
             _INSTANCE_LOCK.release()
+
+
+def _needs_admin_for_login(args, cfg):
+    scheduler = cfg.get("scheduler", {})
+    if not args.game and not scheduler.get("enabled", True):
+        return False
+    games = [args.game] if args.game and args.game != "all" else scheduler.get("run_order", list(GAME_KEYS))
+    import login_helper
+    configured = cfg.get("games", {})
+    return any(key in configured and configured[key].get("enabled", True)
+               and configured[key].get("auto_login", True) is True
+               and login_helper.password_login_allowed(key) for key in games)
 
 
 def _sync_task_time(sched: dict) -> None:
@@ -429,11 +465,15 @@ def _write_results(results):
         Path(name).unlink(missing_ok=True)
 
 
-def _main_inner(argv=None):
+def _parse_args(argv):
     parser = argparse.ArgumentParser(description="三游每日自动化；首次登录与风控需要手动处理")
     parser.add_argument("game", nargs="?", choices=(*GAME_KEYS, "all"))
     parser.add_argument("--dry-run", "-n", action="store_true", help="只预览计划，不修改任务与游戏设置")
-    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    return parser.parse_args(argv)
+
+
+def _main_inner(argv=None):
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
     if not args.dry_run:
         if PAUSE_FILE.exists():
             log.warning("已暂停：%s 存在；请完成手动登录后自行解除暂停", PAUSE_FILE)

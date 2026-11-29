@@ -1,4 +1,4 @@
-"""Run OneDragon with existing game sessions and no native password submission.
+"""Run OneDragon with shared, bounded automatic login instead of native retries.
 
 This modifies only the child process's configuration view. Upstream source and
 the user's saved account/password files are never changed, including on crash.
@@ -27,7 +27,7 @@ def disable_native_password_login(account_class, one_dragon_class):
         setattr(one_dragon_class, name, property(lambda self: False))
 
 
-def guard_login_navigation(enter_game_class):
+def guard_login_navigation(enter_game_class, helper=None, allow_auto_login=False):
     """Recognize a password prompt without clicking a login-method/account switch."""
     original = getattr(enter_game_class, "check_login_related", None)
     if not callable(original):
@@ -42,28 +42,57 @@ def guard_login_navigation(enter_game_class):
             for area in ("国服-账号密码", "国服-账号密码-新", "按钮-登陆其他账号",
                          "国际服-密码输入区域", "B服新-登录记录", "B服新-手机号登录"):
                 if self.round_by_find_area(screen, "打开游戏", area).is_success:
-                    return self.round_fail("需要手动登录；已停止自动切换账号和密码登录")
+                    if not allow_auto_login or helper is None:
+                        return self.round_fail("需要手动登录；未启用自动密码登录")
+                    reason = helper.automation_block_reason("zzz")
+                    if reason or not helper.password_login_allowed("zzz"):
+                        return self.round_fail(reason or helper.gate_msg("zzz"))
+                    if getattr(self, "_hoyo_login_requested", False):
+                        return self.round_fail("自动登录已尝试一次，不重复提交")
+                    self._hoyo_login_requested = True
+                    try:
+                        ok, message = helper.login_once("zzz", "ZenlessZoneZero.exe",
+                                                        max_wait_s=180)
+                    except Exception as exc:
+                        return self.round_fail("自动登录辅助异常（%s），已停止" % type(exc).__name__)
+                    if not ok:
+                        return self.round_fail("自动登录失败：%s" % message)
+                    return self.round_wait("安全自动登录已完成，继续当前游戏会话", wait=1)
         return original(self, screen)
 
     enter_game_class.check_login_related = check_login_related
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         raise ValueError("缺少 OneDragon 目录")
     root = Path(args.pop(0)).resolve()
+    allow_auto_login = "--hoyo-auto-login" in args
+    if allow_auto_login:
+        args.remove("--hoyo-auto-login")
     launcher = root / "src" / "zzz_od" / "application" / "zzz_application_launcher.py"
     if not launcher.is_file():
         raise FileNotFoundError("OneDragon 启动器不存在")
     os.chdir(root)
     sys.path.insert(0, str(root / "src"))
+    project_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(project_root))
     from one_dragon.base.config.game_account_config import GameAccountConfig
     from one_dragon.base.config.one_dragon_config import OneDragonConfig
     from zzz_od.operation.enter_game.enter_game import EnterGame
+    helper = None
+    if allow_auto_login:
+        import login_helper as helper
+        reason = helper.automation_block_reason("zzz")
+        if reason:
+            raise RuntimeError(reason)
     disable_native_password_login(GameAccountConfig, OneDragonConfig)
-    guard_login_navigation(EnterGame)
-    print("[hoyo-session-only] 使用已有游戏会话；失效时请手动登录，不自动提交密码", flush=True)
+    guard_login_navigation(EnterGame, helper=helper, allow_auto_login=allow_auto_login)
+    print("[hoyo-login] 优先沿用已有会话；自动登录受单次提交、冷却和风险锁保护", flush=True)
     sys.argv = [str(launcher), *args]
     runpy.run_path(str(launcher), run_name="__main__")
 

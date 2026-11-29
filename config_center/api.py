@@ -167,14 +167,15 @@ def summary():
     }
 
 
-def login_state():
+def login_state(game=""):
     """Only fixed explanations and status flags; never return stored credentials."""
     try:
         import login_helper
-        return login_helper.login_status()
+        return login_helper.login_status(game) if game else login_helper.login_status()
     except Exception:
         return {"enabled": False, "blocked": False, "paused": (LOG_DIR / "PAUSED").is_file(),
-                "reason": "登录保护状态暂不可用，请查看总控日志", "next_attempt_at": 0}
+                "reason": "登录保护状态暂不可用，请查看总控日志", "reason_code": "state-unavailable",
+                "next_attempt_at": 0}
 
 
 # --------------------------------------------------------------------------- 原神一条龙
@@ -343,13 +344,67 @@ def _mask(s):
 
 def accounts_get():
     meta, doc, _ = R.load_doc("accounts")
+    _, config, _ = R.load_doc("ours")
+    if not isinstance(doc, dict) or not isinstance(config, dict):
+        raise ValueError("账号和总控配置必须是键值对象")
+    scheduler = config.get("scheduler") or {}
+    if not isinstance(scheduler, dict):
+        raise ValueError("scheduler 必须是键值对象")
+    configured = config.get("auto_login", scheduler.get("auto_login", False)) is True
+    games = config.get("games") or {}
+    if not isinstance(games, dict):
+        raise ValueError("games 必须是键值对象")
+    status = login_state()
     out = []
     for key, name in GAMES:
-        sec = (doc or {}).get(key) or {}
+        sec = doc.get(key) or {}
+        game = games.get(key) or {}
+        if not isinstance(sec, dict) or not isinstance(game, dict):
+            raise ValueError("%s 的账号和游戏配置必须是键值对象" % name)
+        has_account, has_password = bool(sec.get("account")), bool(sec.get("password"))
+        game_allowed = game.get("auto_login", True) is True
+        account_allowed = sec.get("auto_login", True) is True
+        game_status = login_state(key)
+        needs = []
+        if not has_account:
+            needs.append("账号")
+        if not has_password:
+            needs.append("密码")
+        if status.get("reason_code") == "state-unavailable":
+            reason = status.get("reason") or "登录保护状态暂不可用，请查看总控日志"
+        elif status.get("paused") or status.get("blocked"):
+            reason = status.get("reason") or "自动登录保护已暂停，请手动处理"
+        elif not (game_allowed and account_allowed):
+            reason = "此游戏的自动登录已关闭"
+        elif needs:
+            reason = "缺少%s；填写后点击底部保存。已有登录会话仍可使用" % "和".join(needs)
+        elif not status.get("configured_enabled", configured):
+            reason = "账号已保存，启用上方总开关后生效"
+        elif game_status.get("cooldown_active") or game_status.get("next_attempt_at", 0) > time.time():
+            reason = "提交冷却中，等待下方显示的可尝试时间"
+        else:
+            reason = "已就绪，出现密码登录界面时自动填写并提交一次"
         out.append({"game": key, "name": name,
                     "account": _mask(sec.get("account")),
-                    "has_password": bool(sec.get("password"))})
-    return {"games": out, "path": "config/accounts.yaml", "login": login_state()}
+                    "has_account": has_account, "has_password": has_password,
+                    "game_allowed": game_allowed, "account_allowed": account_allowed,
+                    "login_reason": reason, "missing_credentials": needs,
+                    "next_attempt_at": game_status.get("next_attempt_at", 0),
+                    "cooldown_active": bool(game_status.get("cooldown_active"))})
+    return {"games": out, "path": "config/accounts.yaml", "login": status,
+            "configured_auto_login": status.get("configured_enabled", configured)}
+
+
+def set_login_policy(payload):
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("自动登录开关必须是 true 或 false")
+    result = R.save_ops("ours", [{"op": "set", "path": "auto_login", "value": enabled}],
+                        note="自动登录总开关")
+    result.update({"configured_auto_login": enabled, "login": login_state(),
+                   "msg": "自动登录已开启；现有暂停、风险锁和冷却仍然有效" if enabled else
+                          "自动登录已关闭，游戏已有登录会话仍可正常使用"})
+    return result
 
 
 def accounts_save(payload):
@@ -363,6 +418,10 @@ def accounts_save(payload):
             ops.append({"op": "set", "path": key + ".account", "value": str(acc)})
         if pwd is not None and pwd != "":
             ops.append({"op": "set", "path": key + ".password", "value": str(pwd)})
+        if "auto_login" in vals:
+            if not isinstance(vals["auto_login"], bool):
+                raise ValueError("每游戏自动登录开关必须是 true 或 false")
+            ops.append({"op": "set", "path": key + ".auto_login", "value": vals["auto_login"]})
     if not ops:
         return {"ok": True, "changed": 0}
     return R.save_ops("accounts", ops, note="账号密码")
@@ -782,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(genshin_save(body))
             if path == "/api/accounts":
                 return self._json(accounts_save(body))
+            if path == "/api/login/policy":
+                return self._json(set_login_policy(body))
             if path == "/api/sources":
                 return self._json(sources_save(body))
             if path == "/api/open":

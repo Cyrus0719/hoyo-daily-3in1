@@ -1898,21 +1898,79 @@
   }
 
   /* ------------------------------------------------------------------ 账号 */
+  function hasPendingLoginChanges() {
+    var pending = false;
+    S.pending.forEach(function (item) {
+      if (item.fid === 'accounts' || (item.fid === 'ours' && /^games\.[^.]+\.auto_login$/.test(item.path))) {
+        pending = true;
+      }
+    });
+    return pending;
+  }
+
+  async function updateLoginPolicy(configured) {
+    if (!configured && hasPendingLoginChanges()) {
+      toast('请先保存账号/密码和每游戏开关，再开启自动登录。', 'err');
+      return null;
+    }
+    return postJSON('/login/policy', { enabled: !configured });
+  }
+
   async function pageAccounts(v) {
     clear(v);
     var a = await getJSON('/accounts');
     var ours = await loadOurs();
     loginNotice(v, a);
     var status = a.login || {};
-    var lc = card('登录保护状态', status.enabled ? '密码登录辅助已启用，仍受冷却与风险锁限制。' : '密码登录辅助已关闭。游戏已有登录态仍可正常复用。');
-    lc.appendChild(hint(status.reason || '首次登录或登录失效时，请先手动打开官方游戏客户端确认状态。'));
+    var configured = a.configured_auto_login === true;
+    var lc = card('自动登录', '启用后，游戏停在密码登录界面时会自动填写已保存的账号密码，并校验登录结果。');
+    var policyRow = el('div', 'row');
+    var policyMain = el('div', 'row-main');
+    policyMain.appendChild(el('div', 'row-label', '启用自动登录'));
+    policyMain.appendChild(el('div', 'row-help', '此开关立即保存，下次每日流程启动时生效；不会单独接管已手动打开的游戏，也不会立即提交密码。三款游戏可以在下方分别允许或关闭。'));
+    policyRow.appendChild(policyMain);
+    var policyControl = el('div', 'row-ctl');
+    var policySwitch = el('button', 'switch');
+    policySwitch.type = 'button';
+    policySwitch.dataset.on = configured ? '1' : '0';
+    policySwitch.setAttribute('aria-label', '启用自动登录');
+    policySwitch.setAttribute('role', 'switch');
+    policySwitch.setAttribute('aria-checked', String(configured));
+    policySwitch.onclick = async function () {
+      policySwitch.disabled = true;
+      try {
+        var result = await updateLoginPolicy(configured);
+        if (!result || fail(result)) return;
+        S.pending.delete('ours|auto_login');
+        S.ours = null;
+        S.summary = null;
+        S.treeCache = {};
+        updateSaveBar();
+        toast(result.msg || '自动登录设置已保存', 'ok');
+        await render();
+      } catch (e) {
+        toast('自动登录开关保存失败：' + (e.message || String(e)), 'err');
+      } finally {
+        policySwitch.disabled = false;
+      }
+    };
+    policyControl.appendChild(policySwitch);
+    policyControl.appendChild(badge(configured ? '总开关已开启' : '总开关已关闭', configured ? 'ok' : 'dim'));
+    policyRow.appendChild(policyControl);
+    lc.appendChild(policyRow);
+    if (status.reason) lc.appendChild(hint('当前状态：' + status.reason));
+    else lc.appendChild(hint(configured ? '已开启。请在下方补齐需要自动登录的游戏账号，并点击底部保存。' : '自动登录已关闭，游戏已有登录会话仍可正常使用。'));
+    if (status.next_attempt_at > Date.now() / 1000) {
+      lc.appendChild(hint('共享冷却结束：' + new Date(status.next_attempt_at * 1000).toLocaleString()));
+    }
+    lc.appendChild(hint('每款游戏 24 小时最多提交一次；失败或结果不确定时，三游共享冷却。验证码、密码错误和风险提示会停止自动登录，普通保存和切换开关不会解除保护。'));
     lc.appendChild(hint('本项目只观察本地登录记录，不按长度判断是否有效，也不自动删除或恢复旧登录凭据。'));
     v.appendChild(lc);
-    var c1 = card('账号与密码', '密码登录辅助默认关闭；填写账号不会自动开启辅助，也不会解除暂停或风险锁。遇到验证码和风险提示时请手动处理。' +
+    var c1 = card('账号与密码', '填写账号后点击底部保存。只有总开关和本游戏允许开关均开启，且账号密码完整时，才会尝试自动登录。' +
       '密码明文保存在本机 config/accounts.yaml（已加进 .gitignore，不会进 GitHub）。');
     var tb = el('table', 'tb');
     var thr = el('tr');
-    ['游戏', '账号', '密码', '单游戏允许（需全局启用）', '每天自动跑'].forEach(function (h) {
+    ['游戏', '账号', '密码', '允许自动登录', '每天自动跑'].forEach(function (h) {
       thr.appendChild(el('th', null, h));
     });
     tb.appendChild(thr);
@@ -1924,8 +1982,13 @@
       acc.type = 'text';
       acc.placeholder = g.account || '（未填）';
       acc.autocomplete = 'off';
-      acc.onchange = function () {
-        if (!acc.value) return;
+      acc.value = pv('accounts', g.game + '.account', '');
+      acc.oninput = function () {
+        if (!acc.value) {
+          S.pending.delete('accounts|' + g.game + '.account');
+          updateSaveBar();
+          return;
+        }
         acc.classList.add('dirty');
         setPending('accounts', g.game + '.account', acc.value);
       };
@@ -1936,8 +1999,13 @@
       pwd.type = 'password';
       pwd.placeholder = g.has_password ? '已保存（留空=不改）' : '未保存';
       pwd.autocomplete = 'new-password';
-      pwd.onchange = function () {
-        if (!pwd.value) return;
+      pwd.value = pv('accounts', g.game + '.password', '');
+      pwd.oninput = function () {
+        if (!pwd.value) {
+          S.pending.delete('accounts|' + g.game + '.password');
+          updateSaveBar();
+          return;
+        }
         pwd.classList.add('dirty');
         setPending('accounts', g.game + '.password', pwd.value);
       };
@@ -1945,21 +2013,39 @@
       tr.appendChild(td2);
       var td3 = el('td', 'c');
       var gf = ((ours.games || {})[g.game] || {}).fields || {};
-      var al = gf.auto_login ? gf.auto_login.value : true;
-      if (status.enabled) td3.appendChild(switchBox('ours', 'games.' + g.game + '.auto_login', al));
-      else td3.appendChild(badge(status.blocked ? '风险锁定' : '辅助关闭', 'dim'));
+      var gamePath = 'games.' + g.game + '.auto_login';
+      var accountPath = g.game + '.auto_login';
+      var al = pv('ours', gamePath, g.game_allowed !== false) && pv('accounts', accountPath, g.account_allowed !== false);
+      var gameSwitch = switchBox('ours', gamePath, al);
+      gameSwitch.setAttribute('aria-label', g.name + '允许自动登录');
+      var originalClick = gameSwitch.onclick;
+      gameSwitch.onclick = function () {
+        originalClick();
+        setPending('accounts', accountPath, gameSwitch.dataset.on === '1');
+      };
+      td3.appendChild(gameSwitch);
       tr.appendChild(td3);
       var td4 = el('td', 'c');
       var en = gf.enabled ? gf.enabled.value : true;
       td4.appendChild(switchBox('ours', 'games.' + g.game + '.enabled', en));
       tr.appendChild(td4);
       tb.appendChild(tr);
+      var statusRow = el('tr');
+      var statusCell = el('td');
+      statusCell.colSpan = 5;
+      var message = g.name + '：' + (g.login_reason || '请先保存账号与开关设置');
+      if ((g.missing_credentials || []).length && message.indexOf('缺少') < 0) {
+        message += '；本游戏尚缺' + g.missing_credentials.join('和');
+      }
+      if (g.next_attempt_at > Date.now() / 1000) {
+        message += '；可再次尝试：' + new Date(g.next_attempt_at * 1000).toLocaleString();
+      }
+      statusCell.appendChild(el('div', 'hint', message));
+      statusRow.appendChild(statusCell);
+      tb.appendChild(statusRow);
     });
     c1.appendChild(tb);
-    c1.appendChild(hint('留空的输入框不会改动已保存的值。全局默认关闭；每款游戏的允许开关不会解除风险锁或 24 小时提交限制，实际状态以上方为准。'));
-    if (!status.enabled && !status.blocked && !status.paused) {
-      c1.appendChild(hint('如需密码辅助，请先确认官方客户端能正常登录，再到「全部配置 → 总控配置」显式启用 auto_login。已有登录态可直接使用，无需填写密码。'));
-    }
+    c1.appendChild(hint('留空不会改动已保存的账号密码。每游戏开关和账号修改通过底部保存；上方总开关立即保存。关闭总开关后仍能配置账号，已保存的登录会话也可继续使用。'));
     v.appendChild(c1);
 
     var c2 = card('怎么算『登录界面』');

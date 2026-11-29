@@ -1,4 +1,7 @@
 import json
+import io
+import sys
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -137,6 +140,61 @@ class LockTests(unittest.TestCase):
             self.assertTrue(second.acquire())
             second.release()
             self.assertTrue(path.exists())
+
+
+class ElevationEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.patches = [patch.object(daily, "setup_log"),
+                        patch.object(daily, "PAUSE_FILE", Path(self.folder.name) / "PAUSED"),
+                        patch.object(daily, "_automation_block_reason", return_value=""),
+                        patch.object(daily, "load_config", return_value={}),
+                        patch.object(daily, "_needs_admin_for_login", return_value=True)]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.elevation = SimpleNamespace(is_admin=Mock(return_value=False),
+                                         relaunch_elevated=Mock(return_value=7))
+        self.modules = patch.dict(sys.modules, {"elevation": self.elevation})
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+
+    def test_relaunch_precedes_lock_and_preserves_child_exit_code(self):
+        with patch.object(daily, "_acquire_single_instance_lock") as lock, \
+                patch.object(daily, "_main_inner") as inner:
+            self.assertEqual(daily.main(["starrail"]), 7)
+            lock.assert_not_called()
+            inner.assert_not_called()
+            self.elevation.relaunch_elevated.assert_called_once()
+
+    def test_pause_never_requests_uac(self):
+        daily.PAUSE_FILE.write_text("manual pause", encoding="utf-8")
+        with patch.object(daily, "_main_inner", return_value=3):
+            self.assertEqual(daily.main([]), 3)
+        self.elevation.is_admin.assert_not_called()
+
+    def test_dry_run_never_requests_uac(self):
+        with patch.object(daily, "_main_inner", return_value=0):
+            self.assertEqual(daily.main(["--dry-run"]), 0)
+        self.elevation.is_admin.assert_not_called()
+
+    def test_invalid_argument_never_requests_uac(self):
+        with patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                daily.main(["invalid-game"])
+        self.assertEqual(error.exception.code, 2)
+        self.elevation.is_admin.assert_not_called()
+
+    def test_admin_executes_without_relaunch_and_releases_lock(self):
+        self.elevation.is_admin.return_value = True
+        lock = Mock()
+        with patch.object(daily, "_INSTANCE_LOCK", lock), \
+                patch.object(daily, "_acquire_single_instance_lock", return_value=True), \
+                patch.object(daily, "_main_inner", return_value=1):
+            self.assertEqual(daily.main(["genshin"]), 1)
+        self.elevation.relaunch_elevated.assert_not_called()
+        lock.release.assert_called_once()
 
 
 if __name__ == "__main__":

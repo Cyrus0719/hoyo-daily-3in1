@@ -11,7 +11,7 @@
   3) 认出是登录界面后：点「账号密码登录」→ 点账号框 → 粘贴账号 → 复核屏幕上真的出现了账号
      → 点密码框 → 粘贴密码 → 点「登录」→ 等登录界面消失
   4) 看到「手机验证码」字样立刻停手（用户明确要求只用账号密码登录）
-默认不输入账号密码。显式启用后，所有游戏共享24小时一次的持久提交预算；失败和不确定结果均不重试。
+默认不输入账号密码。显式启用后，每游戏24小时最多提交一次；失败或不确定结果触发三游共同冷却，确认成功才允许下一游戏。
 
 账号密码只存在 config/accounts.yaml（.gitignore 已排除，绝不进仓库）。
 """
@@ -26,8 +26,18 @@ import subprocess
 import threading
 import queue
 import tempfile
+import uuid
+import re
 from ctypes import wintypes as wt
 from pathlib import Path
+
+# Native shells, pythonw and pipes must all emit the same UTF-8 JSON/text.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import win_guard  # noqa: E402
@@ -39,6 +49,18 @@ ACCOUNTS_FILE = BASE / "config" / "accounts.yaml"
 SHOT_DIR = BASE / "logs" / "login"
 OCR_SCRIPT = BASE / "ocr_helper.py"
 OCR_PY = BASE / "OneDragon-ref" / ".venv" / "Scripts" / "python.exe"
+
+
+def _ocr_install_dir() -> Path:
+    return Path(os.environ.get("HOYO_ONEDRAGON_DIR") or (BASE / "OneDragon-ref"))
+
+
+def _resolve_ocr_python(root=None) -> Path:
+    root = Path(root) if root is not None else _ocr_install_dir()
+    candidates = [root / name / "Scripts" / "python.exe" for name in (".venv", ".env", "venv")]
+    candidates += [root / ".env" / "python" / "python.exe",
+                   root / ".env" / "python.exe", root / "python" / "python.exe"]
+    return next((path for path in candidates if path.is_file()), candidates[0])
 
 u = ctypes.windll.user32
 try:
@@ -123,6 +145,7 @@ _CFG_FILE = BASE / "config" / "daily_config.yaml"
 SAFETY_FILE = BASE / "config" / "login_safety.json"
 PAUSE_FILE = BASE / "logs" / "PAUSED"
 LOGIN_COOLDOWN_S = 24 * 60 * 60
+_ATTEMPT_CONTEXT = threading.local()
 _SAFETY_REASONS = {
     "risk": "检测到账号风险、登录频繁或要求修改密码，自动化已锁定；请先在官方游戏内手动处理。",
     "verification": "登录需要人工安全验证；请在官方游戏内手动处理。",
@@ -138,6 +161,13 @@ def _read_safety() -> dict:
                 or type(data.get("last_attempt", 0)) not in (int, float)
                 or not 0 <= data.get("last_attempt", 0) < 10**12):
             raise ValueError("invalid safety state")
+        attempts = data.get("attempts", {})
+        if not isinstance(attempts, dict):
+            raise ValueError("invalid attempt state")
+        for entry in attempts.values():
+            if (not isinstance(entry, dict) or type(entry.get("at", 0)) not in (int, float)
+                    or not 0 <= entry.get("at", 0) < 10**12):
+                raise ValueError("invalid attempt time")
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError, TypeError):
@@ -176,17 +206,19 @@ def _load_login_policy():
 
 
 def _explicit_login_opt_in() -> bool:
+    config = _load_login_policy()
+    if config is None:
+        return False
+    # An explicit UI setting always wins, including False. Environment overrides
+    # are a compatibility path only when the saved setting is absent.
+    if "auto_login" in config:
+        return config["auto_login"] is True
     if ALLOW_PASSWORD_LOGIN:
         return True
     if os.environ.get("HOYO_ALLOW_AUTO_LOGIN", "").lower() in ("1", "true", "yes", "on"):
         return True
-    config = _load_login_policy()
-    if config is None:
-        return False
     scheduler = config.get("scheduler") or {}
-    if not isinstance(scheduler, dict):
-        scheduler = {}
-    return config.get("auto_login", scheduler.get("auto_login", False)) is True
+    return isinstance(scheduler, dict) and scheduler.get("auto_login", False) is True
 
 
 def automation_block_reason(game: str = "") -> str:
@@ -217,15 +249,71 @@ def password_login_allowed(game: str = "") -> bool:
     return True
 
 
-def login_status() -> dict:
+def _has_confirmed_receipt(data: dict) -> bool:
+    if data.get("version") != 2 or data.get("last_outcome") != "success":
+        return False
+    game, token = data.get("last_game"), data.get("attempt_id")
+    if game not in ("genshin", "starrail", "zzz") or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        return False
+    entry = (data.get("attempts") or {}).get(game) or {}
+    return (entry.get("attempt_id") == token and entry.get("at") == data.get("last_attempt")
+            and entry.get("outcome") == "success" and entry.get("proof") == "positive-screen-confirmed")
+
+
+def _budget_status(game: str = "", data=None, now=None):
+    data = _read_safety() if data is None else data
+    stamp = time.time() if now is None else now
+    shared_until = data.get("last_attempt", 0) + LOGIN_COOLDOWN_S if data.get("last_attempt") else 0
+    if shared_until > stamp and not _has_confirmed_receipt(data):
+        return "shared", shared_until, "前一次密码提交失败或结果未确认，三游共同冷却24小时；不会自动重试。"
+    attempts = data.get("attempts") or {}
+    entry = attempts.get(game, {}) if game else {}
+    until = entry.get("at", 0) + LOGIN_COOLDOWN_S if entry.get("at") else 0
+    if until > stamp:
+        return "game", until, "这款游戏过去24小时已尝试过一次密码登录，不会再次自动提交。"
+    return "", 0, ""
+
+
+def login_status(game: str = "") -> dict:
     data = _read_safety()
     blocked = bool(data.get("blocked"))
     paused = PAUSE_FILE.exists()
-    return {"enabled": _explicit_login_opt_in() and not blocked and not paused,
-            "blocked": blocked, "paused": paused,
-            "reason": automation_block_reason(),
-            "next_attempt_at": data.get("last_attempt", 0) + LOGIN_COOLDOWN_S
-                               if data.get("last_attempt") else 0}
+    configured = _explicit_login_opt_in()
+    scope, next_at, budget_reason = _budget_status(game, data)
+    reason = automation_block_reason(game)
+    reason_code = "paused" if paused else "risk" if blocked else "ready"
+    if blocked and data.get("reason") == "state-unavailable":
+        reason_code = "state-unavailable"
+    config = _load_login_policy() or {}
+    games = config.get("games") or {}
+    settings = games.get(game) or {} if isinstance(games, dict) else {}
+    accounts = load_accounts() if game else {}
+    account = accounts.get(game) or {}
+    per_game = (not game or (isinstance(settings, dict) and settings.get("auto_login", True) is True
+                            and isinstance(account, dict) and account.get("auto_login", True) is True))
+    credentials = bool(isinstance(account, dict) and account.get("account") and account.get("password")) if game else None
+    if not reason and not configured:
+        reason_code, reason = "disabled", "自动密码登录尚未开启，可在账号页开启总开关。"
+    elif not reason and not per_game:
+        reason_code, reason = "game-disabled", "这款游戏的自动登录开关已关闭。"
+    elif not reason and scope:
+        reason_code, reason = "cooldown", budget_reason
+    elif not reason and game and not credentials:
+        reason_code, reason = "credentials-missing", "这款游戏尚未配置完整的账号密码。"
+    effective = configured and per_game and not blocked and not paused and not scope and (credentials is not False)
+    result = {"enabled": effective, "effective_enabled": effective,
+              "configured_enabled": configured, "blocked": blocked, "paused": paused,
+              "reason": reason, "reason_code": reason_code,
+              "cooldown_active": bool(scope), "cooldown_scope": scope,
+              "current_game": data.get("last_game", "") if data.get("last_game") in ("genshin", "starrail", "zzz") else "", "next_attempt_at": next_at,
+              "per_game_enabled": per_game}
+    if game:
+        result.update(game=game, credentials_configured=credentials)
+    return result
+
+
+def read_login_policy() -> dict:
+    return login_status()
 
 
 def block_password_login(reason: str = "risk") -> bool:
@@ -267,8 +355,10 @@ def block_password_login(reason: str = "risk") -> bool:
 
 
 def _reserve_login_attempt(game: str, account: str = "", now=None) -> str:
-    """Persist BEFORE form entry; no account/password is stored in this file."""
+    """Reserve one game attempt; pending/failed attempts also occupy a shared budget."""
     from instance_lock import InstanceLock
+    if game not in ("genshin", "starrail", "zzz"):
+        return "未知游戏，已停止自动登录。"
     if automation_block_reason(game):
         return automation_block_reason(game)
     lock = InstanceLock(SAFETY_FILE.with_suffix(".json.lock"))
@@ -283,10 +373,16 @@ def _reserve_login_attempt(game: str, account: str = "", now=None) -> str:
         if data.get("blocked"):
             return _SAFETY_REASONS.get(data.get("reason"), _SAFETY_REASONS["risk"])
         stamp = time.time() if now is None else now
-        if data.get("last_attempt") and stamp < data["last_attempt"] + LOGIN_COOLDOWN_S:
-            return "过去24小时已尝试过一次密码登录；结果不确定时也不会再次提交，请手动登录。"
-        data.update(last_attempt=stamp, last_game=game)
+        scope, _until, reason = _budget_status(game, data, stamp)
+        if scope:
+            return reason
+        token = uuid.uuid4().hex
+        attempts = dict(data.get("attempts") or {})
+        attempts[game] = {"at": stamp, "outcome": "pending", "attempt_id": token}
+        data.update(version=2, last_attempt=stamp, last_game=game, last_outcome="pending",
+                    attempt_id=token, attempts=attempts)
         _write_safety(data)
+        _ATTEMPT_CONTEXT.token = token
         return ""
     except (OSError, ValueError, TypeError):
         return "无法保存登录次数，已停止本次自动登录。"
@@ -294,10 +390,39 @@ def _reserve_login_attempt(game: str, account: str = "", now=None) -> str:
         lock.release()
 
 
+def _complete_login_attempt(game: str, token: str, success: bool, proof: str = "") -> bool:
+    """Only a matching positive-screen receipt can release the shared budget."""
+    from instance_lock import InstanceLock
+    if success and proof != "positive-screen-confirmed":
+        return False
+    lock = InstanceLock(SAFETY_FILE.with_suffix(".json.lock"))
+    try:
+        if not lock.acquire():
+            return False
+        data = _read_safety()
+        if (not token or data.get("attempt_id") != token or data.get("last_game") != game
+                or (success and data.get("blocked"))):
+            return False
+        attempts = dict(data.get("attempts") or {})
+        entry = dict(attempts.get(game) or {})
+        if entry.get("attempt_id") != token:
+            return False
+        outcome = "success" if success else "failed"
+        entry["outcome"] = outcome
+        if success:
+            entry["proof"] = proof
+        attempts[game] = entry
+        data.update(attempts=attempts, last_outcome=outcome)
+        _write_safety(data)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        lock.release()
+
+
 def gate_msg(game: str = "") -> str:
-    return automation_block_reason(game) or (
-        "%s 自动密码登录默认关闭；请手动打开官方游戏登录并保留登录记录，随后再运行每日任务。"
-        % (game or "这款游戏"))
+    return login_status(game).get("reason") or "自动登录条件尚未满足，已停止本次输入。"
 
 
 _gate_msg = gate_msg
@@ -310,6 +435,8 @@ def load_accounts() -> dict:
         with open(ACCOUNTS_FILE, encoding="utf-8") as fp:
             data = yaml.safe_load(fp) or {}
         return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
     except Exception as e:  # noqa: BLE001
         log.warning("[login] 读取 %s 失败（%s），未加载账号", ACCOUNTS_FILE.name, type(e).__name__)
         return {}
@@ -554,7 +681,21 @@ def _ocr_safe(ocr, shot):
 _CUR_HWND = 0
 
 
+def _remaining(deadline, fallback=0):
+    return max(0.0, deadline - time.monotonic()) if deadline is not None else fallback
+
+
+def _can_interact() -> bool:
+    deadline = getattr(_ATTEMPT_CONTEXT, "deadline", None)
+    game = getattr(_ATTEMPT_CONTEXT, "game", "")
+    if deadline is not None and _remaining(deadline) <= 0:
+        return False
+    return not game or password_login_allowed(game)
+
+
 def _click(x: int, y: int):
+    if not _can_interact():
+        return False
     if not _CUR_HWND or not _foreground(_CUR_HWND, force=True):
         return False
     if _window_at(x, y) != int(_CUR_HWND):
@@ -586,6 +727,8 @@ def _window_at(x: int, y: int) -> int:
 
 
 def _click_window(hwnd, x, y, label: str = "") -> bool:
+    if not _can_interact():
+        return False
     if not hwnd or not _foreground(hwnd, force=True):
         return False
     time.sleep(0.12)
@@ -609,7 +752,7 @@ def _paste(text: str):
     """Paste only while the captured game owns the foreground, restoring clipboard."""
     import pyperclip
     import pyautogui
-    if not _CUR_HWND or int(u.GetForegroundWindow() or 0) != int(_CUR_HWND):
+    if not _can_interact() or not _CUR_HWND or int(u.GetForegroundWindow() or 0) != int(_CUR_HWND):
         return False
     try:
         old = pyperclip.paste()
@@ -618,7 +761,7 @@ def _paste(text: str):
     try:
         pyperclip.copy(text)
         time.sleep(0.15)
-        if int(u.GetForegroundWindow() or 0) != int(_CUR_HWND):
+        if not _can_interact() or int(u.GetForegroundWindow() or 0) != int(_CUR_HWND):
             return False
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.4)
@@ -637,23 +780,28 @@ OCR_TIMEOUT_S = 30
 class Ocr:
     """常驻 ocr_helper 子进程（模型只加载一次，约 1~2 秒/次）。"""
 
-    def __init__(self):
+    def __init__(self, deadline=None):
         self.proc = None
+        self.deadline = deadline
         self._lock = threading.Lock()
 
     def _ensure(self) -> bool:
         if self.proc is not None and self.proc.poll() is None:
             return True
-        if not OCR_PY.exists():
-            log.warning("[login] 找不到 OCR 解释器: %s", OCR_PY)
+        runtime = _resolve_ocr_python()
+        if not runtime.exists():
+            log.warning("[login] 找不到 OCR 解释器: %s", runtime)
             return False
         try:
+            environment = os.environ.copy()
+            environment["HOYO_ONEDRAGON_DIR"] = str(_ocr_install_dir())
+            environment["PYTHONIOENCODING"] = "utf-8"
             self.proc = subprocess.Popen(
-                [str(OCR_PY), str(OCR_SCRIPT)],
+                [str(runtime), str(OCR_SCRIPT)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 creationflags=0x08000000,  # CREATE_NO_WINDOW
-                cwd=str(BASE),
+                cwd=str(BASE), env=environment,
             )
             return True
         except Exception as e:  # noqa: BLE001
@@ -678,7 +826,8 @@ class Ocr:
 
             threading.Thread(target=exchange, name="login-ocr-read", daemon=True).start()
             try:
-                line = response.get(timeout=OCR_TIMEOUT_S)
+                timeout = min(OCR_TIMEOUT_S, _remaining(self.deadline, OCR_TIMEOUT_S))
+                line = response.get(timeout=timeout)
                 data = json.loads(line) if line.strip() else {}
             except (queue.Empty, ValueError, TypeError):
                 log.warning("[login] OCR 超时或输出无效，已停止本轮识别")
@@ -724,6 +873,9 @@ def _center(box):
 
 
 def is_login_screen(boxes) -> bool:
+    # Real form fields take priority over a promotional welcome string.
+    if _pick(boxes, ("请输入密码", "输入密码", "请输入账号", "请输入帐号", "输入手机号", "手机号/邮箱", "邮箱/手机号"), min_score=0.3):
+        return True
     # ★ 2026-11-19：「欢迎回来 / 进入游戏」是【登录成功之后】的过场页，不是登录框。
     #   崩铁这一页的按钮文字跟登录框的提交按钮一模一样，认错了就会一直去填表。
     if _is_welcome(boxes):
@@ -866,6 +1018,90 @@ def _handle_risk(boxes) -> str:
     return ""
 
 
+def _has_uid(boxes) -> bool:
+    for box in boxes:
+        if box.get("score", 0) >= 0.5 and re.search(r"\bUID[:：]?\d{6,}", _txt(box), flags=re.I):
+            return True
+    # OCR may split the label and the number; only combine adjacent boxes on
+    # the same row, never an arbitrary account number elsewhere on screen.
+    for label in boxes:
+        if label.get("score", 0) < 0.5 or _txt(label).upper() not in ("UID", "UID:", "UID："):
+            continue
+        if not all(key in label for key in ("x1", "x2", "y1", "y2")):
+            continue
+        height = max(1, label["y2"] - label["y1"])
+        for value in boxes:
+            if (value.get("score", 0) >= 0.5 and re.fullmatch(r"\d{6,12}", _txt(value))
+                    and all(key in value for key in ("x1", "x2", "y1", "y2"))
+                    and _overlaps(label, value, pad=3)
+                    and 0 <= value["x1"] - label["x2"] <= height * 3):
+                return True
+    return False
+
+
+def _session_evidence(boxes) -> str:
+    if not boxes:
+        return ""
+    texts = [_txt(box) for box in boxes if isinstance(box, dict) and box.get("score", 0) >= 0.5]
+    joined = " ".join(texts)
+    if (not texts or _risk_reason(boxes) or _has_error(boxes)
+            or any(word in joined for word in ("请输入", "输入密码", "忘记密码", "账号密码", "帐号密码",
+                                               "验证码", "用户协议", "隐私政策"))):
+        return ""
+    if _has_uid(boxes):
+        return "uid"
+    if any(word in joined for word in ("冒险等阶", "开拓等级", "绳网等级", "派蒙", "星际和平指南", "快捷手册")):
+        return "world-hud"
+    exact_entry = any(text in ("点击进入", "点击进入游戏", "点击任意位置", "点击任意位置继续", "开始游戏")
+                      for text in texts)
+    welcome = any(word in joined for word in _WELCOME_WORDS)
+    masked_account = bool(re.search(r"\d{2,}[*＊]{3,}\d{2,}", joined))
+    if welcome and (masked_account or exact_entry):
+        return "welcome"
+    if exact_entry:
+        return "enter-game"
+    return ""
+
+
+def _world_evidence(boxes, game: str) -> bool:
+    evidence = _session_evidence(boxes)
+    if not evidence:
+        return False
+    texts = [_txt(box) for box in boxes if isinstance(box, dict) and box.get("score", 0) >= 0.5]
+    joined = " ".join(texts)
+    if _is_welcome(boxes) or any(text in ("进入游戏", "点击进入", "点击进入游戏", "点击任意位置", "点击任意位置继续", "开始游戏") for text in texts):
+        return False
+    hints = {
+        "genshin": ("派蒙", "冒险等阶", "冒险等级", "任务", "背包", "角色", "元素视野", "队伍配置"),
+        "starrail": ("开拓等级", "每日实训", "开拓力", "星际和平指南", "任务", "跃迁", "队伍"),
+        "zzz": ("绳网等级", "快捷手册", "电量", "录像店", "街区", "代理人", "委托"),
+    }.get(game, ())
+    hits = sum(word in joined for word in hints)
+    return hits >= 1 and evidence == "uid" or hits >= 2
+
+
+def _open_session_menu(hwnd, game: str, deadline) -> bool:
+    """One ESC may reveal a sparse world's menu; never confirm a quit dialog."""
+    if not password_login_allowed(game) or _remaining(deadline) <= 0:
+        return False
+    if not _foreground(hwnd, force=True):
+        return False
+    if not password_login_allowed(game) or int(u.GetForegroundWindow() or 0) != int(hwnd):
+        return False
+    import pyautogui
+    pyautogui.press("esc")
+    return True
+
+
+def _entry_button(boxes):
+    if not _session_evidence(boxes):
+        return None
+    for box in boxes:
+        if _txt(box) in ("进入游戏", "点击进入", "点击进入游戏", "点击任意位置", "点击任意位置继续", "开始游戏"):
+            return box
+    return None
+
+
 def _has_error(boxes) -> str:
     # Never persist OCR text: it may contain an account number or form contents.
     if _pick(boxes, ERR_WORDS):
@@ -936,7 +1172,7 @@ def _account_ok(got: str, account: str) -> bool:
         import re
         pattern = re.escape(got).replace(r"\*", ".").replace("＊", ".")
         return bool(re.fullmatch(pattern, account)) and len(digits) >= 4
-    return len(digits) >= 6 and len(digits) <= len(expected) and digits in expected
+    return False
 
 
 def _fill_account(hwnd, ox, oy, acc_box, account, ocr, game, tag, attempts: int = 3):
@@ -1124,7 +1360,7 @@ def _tick_agreement(hwnd, ox: int, oy: int, boxes, shot, uniq: str = "", ocr=Non
         log.info("[login] 『%s』已经勾上了", _txt(box)[:18])
         return True
     rect = _client_rect(hwnd) or (0, 0, 0, 0)
-    w = rect[2] - rect[0]
+    w = rect[2]
     deadline = time.time() + 12
     for i, k in enumerate(_AGREE_X_STEPS):
         if time.time() > deadline:
@@ -1145,7 +1381,7 @@ def _tick_agreement(hwnd, ox: int, oy: int, boxes, shot, uniq: str = "", ocr=Non
             if _close_protocol(hwnd, ox, oy, ocr, uniq):
                 continue
             return False
-    log.warning("[login] 协议勾选没生效（金色像素没出现），继续试登录")
+    log.warning("[login] 协议勾选状态未确认，停止提交")
     return False
 
 
@@ -1159,19 +1395,24 @@ def _submit_login(hwnd, ox, oy, boxes, pwd_field, ocr, tag, game: str,
         log.warning("[login] 没有可确认的登录按钮，已停止（不使用回车兜底）")
         return False
     cx, cy = _center(button)
+    if not password_login_allowed(game) or not _can_interact():
+        return False
     log.info("[login] 提交一次登录（结果不确定也不会重试）")
     return bool(_click_window(hwnd, ox + cx, oy + cy, label="登录"))
 
 
 def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
                shot_tag: str = "", max_wait_s: int = 150,
-               exe: str = "", window_wait_s: float = 120):
+               exe: str = "", window_wait_s: float = 120, deadline=None):
     """在已经确认是登录界面的窗口上，走一遍账号密码登录。返回 (ok, message)。
 
     每一步都回读屏幕确认，任何一步对不上就停手：宁可不登录，也不乱输密码。
 
     ※ 不要直接调它，用下面的 try_login（带"同款游戏串行"的锁）。
     """
+    deadline = deadline if deadline is not None else time.monotonic() + max_wait_s
+    if _remaining(deadline) <= 0:
+        return False, "自动登录总时限已用完"
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     tag = shot_tag or time.strftime("%Y%m%d-%H%M%S")
     rect = _client_rect(hwnd)
@@ -1180,7 +1421,7 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
         # 2026-11-23：只等 8 秒就放弃了；2026-11-26：三月七正在「终止 → 重启」，
         # 我们手里那个 hwnd 已经销毁、新的还没建好 —— 两次尝试全废，整轮空跑。
         # 现在等得更久，而且每一轮都【重新找窗口】（重启后的 hwnd 是新的）。
-        hwnd2, rect = _wait_usable_window(exe, hwnd, timeout_s=window_wait_s)
+        hwnd2, rect = _wait_usable_window(exe, hwnd, timeout_s=min(window_wait_s, _remaining(deadline)))
         if hwnd2:
             hwnd = hwnd2
     if not rect:
@@ -1210,6 +1451,9 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
             _grab(hwnd, shot)
             boxes = ocr.run(shot) or boxes
 
+    if not is_login_screen(boxes):
+        return False, "画面不是可确认的登录表单，已停止自动输入"
+
     # 1) 验证码登录页 → 先切到「账号密码登录」
     pwd_field = _find_password_field(boxes)
     if pwd_field is None:
@@ -1237,6 +1481,11 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
 
     if acc_field is None or _overlaps(acc_field, pwd_field):
         return False, "账号输入框位置不明确，已停止自动输入"
+    if not password_login_allowed(game) or _remaining(deadline) <= 0:
+        return False, gate_msg(game)
+    reason = _reserve_login_attempt(game, account)
+    if reason:
+        return False, reason
     ok, boxes, acc_field = _fill_account(hwnd, ox, oy, acc_field, account, ocr, game, tag)
     if not ok:
         return False, "账号没输进去（复核失败，不输入密码）"
@@ -1254,7 +1503,9 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
         boxes_ag = ocr.run(shot_ag)
         if boxes_ag:
             boxes = boxes_ag
-        _tick_agreement(hwnd, ox, oy, boxes, shot_ag, uniq=tag, ocr=ocr)
+        agreement = _pick(boxes, ("同意",), exclude_any=("已同意", "不同意"), min_score=0.25)
+        if agreement and not _tick_agreement(hwnd, ox, oy, boxes, shot_ag, uniq=tag, ocr=ocr):
+            return False, "用户协议勾选状态未确认，已停止（不提交密码）"
     else:
         log.warning("[login] 截不到窗口，跳过协议勾选")
 
@@ -1268,13 +1519,15 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
     #    ★ 2026-11-20 实测：07:25:31 提交时画面正停在协议页，07:25:40 就"看不见登录框了"，
     #      于是被判成"登录成功"，游戏在协议页上干等了两分钟。现在要求：
     #      连续两次都不是登录框、也不是协议页，才算成功。
-    deadline = time.time() + max_wait_s
     clean = 0
     grab_fail = 0
-    while time.time() < deadline:
-        time.sleep(3)
+    while time.monotonic() < deadline:
+        if automation_block_reason(game) or not _explicit_login_opt_in():
+            return False, gate_msg(game)
+        time.sleep(min(2.0, _remaining(deadline)))
         shot = SHOT_DIR / ("%s_%s_wait.png" % (game, tag))
         if not _grab(hwnd, shot):
+            clean = 0
             # 以前这里直接 return "等待过程中窗口消失"；现在截不到只是"看不清"，
             # 连续 6 次（约 18 秒）都截不到才放弃。
             grab_fail += 1
@@ -1284,6 +1537,7 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
         grab_fail = 0
         boxes_w = _ocr_safe(ocr, shot)
         if not boxes_w:
+            clean = 0
             continue
         if _is_protocol_page(boxes_w, width):
             log.warning("[login] 提交后又冒出协议页 → 先关掉它再继续等")
@@ -1301,63 +1555,182 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
         if is_login_screen(boxes_w):
             clean = 0
             continue
-        if not _is_welcome(boxes_w) and not _pick(boxes_w, ("点击进入", "点击任意", "开始游戏", "UID")):
+        if not _session_evidence(boxes_w):
             clean = 0
             continue
         clean += 1
         if clean >= 3:
-            return True, "已看到游戏进入界面（请以每日任务实际完成为准）"
+            _ATTEMPT_CONTEXT.proof = "positive-screen-confirmed"
+            return True, "登录已确认（连续三次看到明确的游戏会话画面），继续每日任务"
     return False, "等了 %d 秒登录界面还在" % max_wait_s
 
 
 def try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
               shot_tag: str = "", max_wait_s: int = 150,
-              exe: str = "", window_wait_s: float = 120):
-    """登录一次（带闸：同一款游戏同一时刻只允许一个执行体在填表）。
-
-    2026-11-27 事故：两个兜底线程 + 一次抢救同时在打字，账号被输成两遍
-    （<redacted-account>），谁都登不进去。这里用一把每款游戏一把的锁，
-    抢不到就直接放弃这一轮 —— 让已经在登录的那个专心做完。
-    """
+              exe: str = "", window_wait_s: float = 120, deadline=None):
     if not password_login_allowed(game):
-        return False, _gate_msg(game)
-    lk = _game_lock(game)
-    if not lk.acquire(blocking=False):
-        log.info("[login] 另一个线程正在登录 %s，这一轮跳过（绝不两个线程一起打字）", game)
+        return False, gate_msg(game)
+    lock = _game_lock(game)
+    if not lock.acquire(blocking=False):
         return False, "已有另一个线程在登录，跳过"
+    phase_end = time.monotonic() + max_wait_s
+    deadline = min(deadline, phase_end) if deadline is not None else phase_end
+    prior_ocr_deadline = getattr(ocr, "deadline", None)
+    ocr.deadline = deadline
+    _ATTEMPT_CONTEXT.token = ""
+    _ATTEMPT_CONTEXT.proof = ""
+    _ATTEMPT_CONTEXT.game = game
+    _ATTEMPT_CONTEXT.deadline = deadline
+    ok, message = False, "自动登录未完成，已停止本次尝试"
     try:
-        reason = _reserve_login_attempt(game, account)
-        if reason:
-            return False, reason
-        reason = automation_block_reason(game)
-        if reason:
-            return False, reason
-        return _try_login(hwnd, game, account, password, ocr, shot_tag=shot_tag,
-                          max_wait_s=max_wait_s, exe=exe, window_wait_s=window_wait_s)
+        ok, message = _try_login(hwnd, game, account, password, ocr, shot_tag=shot_tag,
+                                 max_wait_s=max_wait_s, exe=exe, window_wait_s=window_wait_s,
+                                 deadline=deadline)
+        if ok and getattr(_ATTEMPT_CONTEXT, "proof", "") != "positive-screen-confirmed":
+            ok, message = False, "登录结果缺少连续正向画面确认，已保留冷却且停止运行"
+        return ok, message
     finally:
-        lk.release()
+        token = getattr(_ATTEMPT_CONTEXT, "token", "")
+        if token:
+            # An exception, timeout or an unproven True result keeps the shared
+            # budget occupied. Failed state writes are conservative as well.
+            _complete_login_attempt(game, token, success=bool(ok),
+                                    proof=getattr(_ATTEMPT_CONTEXT, "proof", ""))
+        _ATTEMPT_CONTEXT.token = ""
+        _ATTEMPT_CONTEXT.proof = ""
+        _ATTEMPT_CONTEXT.game = ""
+        _ATTEMPT_CONTEXT.deadline = None
+        ocr.deadline = prior_ocr_deadline
+        lock.release()
 
 
 def login_once(game: str, exe: str, tag: str = "", max_wait_s: int = 150):
-    """找窗口 → 确认是登录界面 → 登录一次。返回 (ok, message)。"""
+    """Use the current game window once; never open or close a game here."""
     if not password_login_allowed(game):
-        return False, _gate_msg(game)
-    hwnd, size = win_guard.find_window(exe)
+        return False, gate_msg(game)
+    deadline = time.monotonic() + max_wait_s
+    hwnd, _size = win_guard.find_window(exe)
     if not hwnd:
-        return False, "没有 %s 窗口" % exe
-    ocr = Ocr()
+        return False, "没有可用的游戏窗口"
+    ocr = Ocr(deadline=deadline)
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
     try:
         shot = SHOT_DIR / ("%s_%s_probe.png" % (game, tag or time.strftime("%Y%m%d-%H%M%S")))
         if not _grab(hwnd, shot):
-            return False, "截不到窗口"
+            return False, "截不到游戏窗口"
         boxes = ocr.run(shot)
+        risk = _handle_risk(boxes)
+        if risk:
+            return False, risk
         if not is_login_screen(boxes):
-            return False, "不是登录界面"
+            return False, "当前画面不是明确的登录表单；未输入或提交密码"
         account, password = get_account(game)
         if not account:
-            return False, "config/accounts.yaml 里没有 %s 的账号密码" % game
-        return try_login(hwnd, game, account, password, ocr, shot_tag=tag, max_wait_s=max_wait_s,
-                         exe=exe)
+            return False, "尚未配置这款游戏的完整账号密码"
+        return try_login(hwnd, game, account, password, ocr, shot_tag=tag,
+                         max_wait_s=max_wait_s, exe=exe,
+                         window_wait_s=min(120, _remaining(deadline)), deadline=deadline)
+    finally:
+        ocr.close()
+
+
+def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
+                   wait_window_s: int = 240, login_wait_s: int = 180, timeout_s=None):
+    """Launch at most once, keep that game alive, and hand its confirmed session on.
+
+    Existing token login gets priority and consumes no password budget. There is
+    no game close/relaunch, registry repair or separate after-run login here.
+    """
+    if not password_login_allowed(game):
+        return False, gate_msg(game)
+    total = float(timeout_s) if timeout_s is not None else wait_window_s + login_wait_s
+    if total <= 0:
+        return False, "本款游戏总时限已用完"
+    deadline = time.monotonic() + total
+    import game_proc
+    if not game_proc.running(exe):
+        command = list(launch_cmd or [])
+        if not command:
+            return False, "没有游戏启动命令"
+        if automation_block_reason(game) or not password_login_allowed(game):
+            return False, gate_msg(game)
+        try:
+            subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as error:
+            return False, "游戏启动失败（%s）" % type(error).__name__
+    hwnd, _rect = _wait_usable_window(exe, timeout_s=min(wait_window_s, _remaining(deadline)))
+    if not hwnd:
+        return False, "未在时限内获得可用游戏窗口"
+    ocr = Ocr(deadline=deadline)
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    clean = 0
+    world_clean = 0
+    login_since = None
+    login_tried = False
+    entry_clicks = 0
+    menu_probed = False
+    last_entry_click = -100.0
+    try:
+        while _remaining(deadline) > 0:
+            if not password_login_allowed(game):
+                return False, gate_msg(game)
+            shot = SHOT_DIR / ("%s_session_probe.png" % game)
+            if not _grab(hwnd, shot):
+                clean = world_clean = 0
+                time.sleep(min(1.0, _remaining(deadline)))
+                continue
+            boxes = ocr.run(shot)
+            risk = _handle_risk(boxes)
+            if risk:
+                return False, risk
+            world_clean = world_clean + 1 if _world_evidence(boxes, game) else 0
+            if world_clean >= 3:
+                return True, "已连续三次确认游戏主界面；保持同一游戏进程并交给引擎继续"
+            clean = clean + 1 if _session_evidence(boxes) else 0
+            button = _entry_button(boxes)
+            if clean >= 3 and button is not None and entry_clicks < 2 and time.monotonic() - last_entry_click >= 10:
+                # This is a confirmed authenticated title page, not a password
+                # form. These two bounded game-entry clicks never resubmit it.
+                if automation_block_reason(game) or not password_login_allowed(game):
+                    return False, gate_msg(game)
+                rect = _client_rect(hwnd)
+                if rect:
+                    _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = game, deadline
+                    try:
+                        x, y = _center(button)
+                        if _click_window(hwnd, rect[0] + x, rect[1] + y, label="进入游戏主界面"):
+                            entry_clicks += 1
+                            last_entry_click = time.monotonic()
+                            clean = 0
+                    finally:
+                        _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = "", None
+            if (clean >= 3 and not world_clean and _session_evidence(boxes) == "uid"
+                    and button is None and not _is_welcome(boxes) and not menu_probed):
+                menu_probed = True
+                _open_session_menu(hwnd, game, deadline)
+                clean = 0
+            if is_login_screen(boxes):
+                if login_since is None:
+                    login_since = time.monotonic()
+                if time.monotonic() - login_since >= 20:
+                    if login_tried:
+                        return False, "登录表单再次出现，已停止（不会追加密码提交）"
+                    account, password = get_account(game)
+                    if not account:
+                        return False, "尚未配置这款游戏的完整账号密码"
+                    login_tried = True
+                    ok, message = try_login(hwnd, game, account, password, ocr,
+                                            max_wait_s=min(login_wait_s, _remaining(deadline)), exe=exe,
+                                            window_wait_s=min(120, _remaining(deadline)), deadline=deadline)
+                    if not ok:
+                        return False, message
+                    login_since = None
+                    clean = 0
+            elif boxes:
+                login_since = None
+            time.sleep(min(2.0, _remaining(deadline)))
+        return False, "未在总时限内确认游戏主界面；没有重新启动或追加密码提交"
     finally:
         ocr.close()
 
@@ -1434,13 +1807,17 @@ def watch(exe: str, game: str, stop_event: threading.Event = None,
                     continue
                 n_skip = 0
                 boxes = _ocr_safe(ocr, shot)
+                if _handle_risk(boxes):
+                    return
+                if not password_login_allowed(game):
+                    return
                 if is_login_screen(boxes):
                     # ★ 2026-11-20：登录框刚冒出来时【先别动手】。
                     #   游戏可能正在拿"记住的账号"自动登录；我们一上来就点「账号密码」
                     #   切换登录方式，等于把这次自动登录打断 —— 当天 07:25:15 我们点了
                     #   那个标签，07:25:18 注册表里的账号就被清成 24 字节空值。
                     #   所以先等它一下：等得起就等 20 秒，账号本来就已经空了的只等 6 秒。
-                    grace = _login_grace(game)
+                    grace = 20
                     log.warning("[login] %s 掉登录了（记住的账号 %d 字节），先等 %d 秒看它自己能不能登进去",
                                 game, _adl_len(game), grace)
                     t_wait = time.time()
@@ -1452,7 +1829,8 @@ def watch(exe: str, game: str, stop_event: threading.Event = None,
                         shot_g = SHOT_DIR / ("%s_%s_grace.png" % (game, tag))
                         if not _grab(hwnd, shot_g, raise_=False):
                             continue
-                        if not is_login_screen(_ocr_safe(ocr, shot_g)):
+                        observed = _ocr_safe(ocr, shot_g)
+                        if _session_evidence(observed):
                             auto = True
                             break
                     if auto:

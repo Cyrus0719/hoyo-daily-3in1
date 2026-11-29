@@ -653,6 +653,7 @@ class BetterGIAdapter:
         self._game_log_base = -1   # 原神自己 output_log.txt 的基线（查本地登录缓存有没有坏）
         self._run_started_at = time.time()   # 本次开跑时刻（判断游戏日志是不是这次写的）
         self._deadline = None
+        self._session_prepared = False
 
     def _run_one_dragon(self, target: dict, timeout_s: int, idx: int, override: dict = None) -> None:
         """起一趟一条龙并等它跑完。"""
@@ -697,22 +698,39 @@ class BetterGIAdapter:
         _HEAL_ADDED = []
         _LOGIN_CACHE_BROKEN = False
         self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
+        if login_helper is not None:
+            reason = login_helper.automation_block_reason("genshin")
+            if reason:
+                raise RuntimeError(reason)
+        if not self.targets:
+            self.finished = True
+            return
         kill_bettergi_if_running()   # 保证单实例（startOneDragon 参数走激活流程）
-        if not kill_game_if_running(self.cfg.get("client_path", "")):
+        if (login_helper is not None and self.cfg.get("auto_login", True) is True
+                and login_helper.password_login_allowed("genshin")):
+            path = self.cfg.get("client_path") or ""
+            if not path:
+                raise ValueError("原神自动登录需要配置游戏路径")
+            self._guard = win_guard.watch_async("genshin")
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("原神准备阶段已超过总运行时限")
+            ok, message = login_helper.ensure_session(
+                "genshin", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
+                timeout_s=remaining)
+            if not ok:
+                raise RuntimeError("原神自动登录未完成：%s" % message)
+            self._session_prepared = True
+            log.info("[BetterGI] %s；保留同一游戏实例交给引擎", message)
+        elif not kill_game_if_running(self.cfg.get("client_path", "")):
             log.warning("[BetterGI] 游戏进程还开着，而且是刚启动的（拒绝强杀）；"
                         "BetterGI 会接管这个已在运行的游戏，通常也能正常进世界")
                                      # 先关游戏：让它自己从登录界面进游戏，
                                      # 否则用户把游戏停在某个界面时 BetterGI 会一直等（实测 10/3-10/5 空等一小时）
-        # ※ 2026-11-17 已【删除】"预登录"（自己把游戏拉起来登录、再关掉）：
-        #   它会先让游戏启动十几秒、然后 WM_CLOSE，紧接着上游又启动一次 —— 实测这正是
-        #   "记住的账号被清掉"的元凶（崩铁 12:44 的登录数据还是好的，13:00 就变成空值、
-        #   弹手机验证码页）。登录兜底改由下面的后台 watch 线程做：游戏已经开着时填表。
+        # 自动登录准备成功后保留同一游戏实例。不会为了“补登”先关掉再重开。
         _log_baseline()              # 记日志基线：只看本次新增的内容
         self._run_started_at = time.time()
         self._game_log_base = _game_log_size()   # 原神自己日志的基线（查本地快速登录缓存）
-        if not self.targets:
-            self.finished = True
-            return
         t = self.targets[0]                      # 秘境 target（switch_only 的条目已在 __init__ 过滤掉）
         timeout_s = int(t.get("timeout_minutes", 60) * 60)
 
@@ -720,19 +738,8 @@ class BetterGIAdapter:
         # 危战开着时它先吃树脂；没开时 BetterGI 自己跳过，接着按当天规则打地脉花/秘境。
         # ※ 曾为了"树脂全给危战"拆成两趟（第二趟重开游戏），10/10 实测第二趟进至冬秘境按 F 之后
         #   BetterGI 直接没了、树脂一点没花 —— 换新游戏会话风险太大，回退单趟。
-        # 【登录兜底】BetterGI 自己没有登录能力：游戏停在登录界面时它只会干等，
-        #   等不到就自己杀游戏重开（2026-11-09 就是这样白跑一趟）。所以起一个后台线程
-        #   盯着游戏窗口，一旦认出登录界面就用【账号密码登录】把账号密码填进去
-        #   （看到「手机验证码」立即停手，一次运行最多提交一次，见 login_helper.py）。
-        self._login_stop = threading.Event()
-        if login_helper is not None and self.cfg.get("auto_login", True):
-            try:
-                # 间隔 3 秒（2026-11-16）：BetterGI 从"游戏到前台"到自己放弃只有几十秒，
-                # 10 秒一轮经常一整轮都没看到登录界面，于是它把游戏杀掉重开。
-                login_helper.watch("YuanShen.exe", "genshin", stop_event=self._login_stop,
-                                   timeout_s=timeout_s + 600, interval_s=3)
-            except Exception as e:   # noqa: BLE001
-                log.warning("[BetterGI] 登录兜底线程没起来（不影响主流程）: %s", e)
+        # Credentials are handled before the engine starts, so the engine cannot
+        # race a background helper while it is filling or submitting the form.
         self._run_one_dragon(t, timeout_s, 0, None)
         # 【重试一次】第一趟没跑完（没有完成标记）通常发生在"开机后第一次启动游戏特别慢"
         #   或者引擎自己把游戏杀掉重开的时候。2026-11-09 就是：07:00 开机、07:10 就跑，
@@ -741,7 +748,7 @@ class BetterGIAdapter:
         #   只重试一次，避免无限循环。
         # 早退（< 3 分钟就自己收工）也算"值得重试"：2026-11-13 那两趟分别只活了 10 秒和 1.4 秒，
         #   日志里一个失败特征都没留下，_should_retry() 看不出来，于是只跑一趟就放弃了。
-        if self.failed and not _LOGIN_CACHE_BROKEN and time.monotonic() < self._deadline and (_should_retry() or self._last_elapsed < 180):
+        if self.failed and not self._session_prepared and not _LOGIN_CACHE_BROKEN and time.monotonic() < self._deadline and (_should_retry() or self._last_elapsed < 180):
             log.warning("[BetterGI] 第一趟没有跑完（耗时 %.0f 秒），准备重试一次"
                         "（先杀干净引擎和游戏，等它彻底退出，重置日志基线）", self._last_elapsed)
             kill_bettergi_if_running()

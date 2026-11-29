@@ -319,6 +319,13 @@ class ZZZAdapter:
         self._t0 = 0.0
         self._log_base = 0
         self._deadline = None
+        self._allow_auto_login = False
+
+    def _command(self):
+        command = [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR)]
+        if self._allow_auto_login:
+            command.append("--hoyo-auto-login")
+        return [*command, "-c", "-i", INSTANCE]
 
     def start(self):
         global PY
@@ -330,6 +337,8 @@ class ZZZAdapter:
             reason = login_helper.automation_block_reason("zzz")
             if reason:
                 raise RuntimeError(reason)
+            self._allow_auto_login = (self.cfg.get("auto_login", True) is True
+                                      and login_helper.password_login_allowed("zzz"))
         _kill_gui_if_running()
         _ensure_background_mode()
         # 2026-11-14：不再无条件 /F 硬杀（绝区零的 USD_*.bin 就是账号本地存储，
@@ -348,12 +357,10 @@ class ZZZAdapter:
         if proxy:
             env["HTTP_PROXY"] = proxy
             env["HTTPS_PROXY"] = proxy
-        args = [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR), "-c", "-i", INSTANCE]
-        # 【登录兜底】绝区零不用我们自己点：OneDragon 原生支持「国服-账号密码登录」
-        #   （enter_game.py 的 check_login_related/input_account_password）。只要把账号密码
-        #   写进它的 config/01/game_account.yml，掉登录时它会自己选账号密码登录（不是验证码）。
-        # The child runner hides existing native passwords as well; merely not
-        # copying a new password would still permit the upstream login loop.
+        args = self._command()
+        # The child runner routes a detected password prompt to the shared
+        # single-attempt helper, then resumes this same engine/game instance.
+        # Native passwords remain hidden to prevent upstream retry loops.
         log.info("[zzz] 启动 OneDragon CLI(提权上下文，无 UAC): %s", " ".join(args))
         try:
             log_dir = BASE / "logs"
@@ -447,7 +454,7 @@ class ZZZAdapter:
         if proxy:
             env["HTTP_PROXY"] = proxy
             env["HTTPS_PROXY"] = proxy
-        self._spawn(env, [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR), "-c", "-i", INSTANCE])
+        self._spawn(env, self._command())
         if not self._wait_once(max(1, math.ceil(remaining))):
             return False
         return _finish_check(self._log_base)

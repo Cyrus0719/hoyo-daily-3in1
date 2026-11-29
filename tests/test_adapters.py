@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 import tempfile
 import subprocess
 import sys
@@ -7,12 +8,49 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from adapters import bettergi, starrail, zzz
 
 
 class BetterGIRegressionTests(unittest.TestCase):
+    def test_successful_automatic_login_preserves_instance_for_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 ensure_session=Mock(return_value=(True, "session ready")),
+                                 watch=Mock())
+        adapter = bettergi.BetterGIAdapter({"client_path": "C:/Game/YuanShen.exe", "auto_login": True},
+                                           [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", helper), \
+                patch.object(bettergi, "kill_bettergi_if_running"), \
+                patch.object(bettergi, "kill_game_if_running") as close, \
+                patch.object(bettergi, "_log_baseline"), \
+                patch.object(bettergi, "_game_log_size", return_value=0), \
+                patch.object(bettergi.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_run_one_dragon") as run:
+            adapter.start()
+            helper.ensure_session.assert_called_once()
+            close.assert_not_called()
+            helper.watch.assert_not_called()
+            run.assert_called_once()
+            self.assertTrue(adapter._session_prepared)
+
+    def test_failed_automatic_login_never_starts_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 ensure_session=Mock(return_value=(False, "risk detected")))
+        adapter = bettergi.BetterGIAdapter({"client_path": "C:/Game/YuanShen.exe", "auto_login": True},
+                                           [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", helper), \
+                patch.object(bettergi, "kill_bettergi_if_running"), \
+                patch.object(bettergi, "kill_game_if_running") as close, \
+                patch.object(bettergi.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_run_one_dragon") as run:
+            with self.assertRaises(RuntimeError):
+                adapter.start()
+            close.assert_not_called()
+            run.assert_not_called()
+
     def test_target_timeout_is_limited_by_whole_game_budget(self):
         adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
         adapter._deadline = 110
@@ -49,6 +87,36 @@ class BetterGIRegressionTests(unittest.TestCase):
 
 
 class StarRailRegressionTests(unittest.TestCase):
+    def test_successful_automatic_login_is_not_closed_before_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 ensure_session=Mock(return_value=(True, "session ready")),
+                                 watch=Mock())
+        adapter = starrail.StarRailAdapter({"client_path": "C:/Game/StarRail.exe", "auto_login": True}, [])
+        with patch.object(starrail, "login_helper", helper), \
+                patch.object(Path, "exists", return_value=True), \
+                patch.object(starrail, "write_config"), \
+                patch.object(starrail, "_log_baseline", return_value={}), \
+                patch.object(starrail, "kill_game_if_running") as close, \
+                patch.object(starrail.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_spawn") as spawn:
+            adapter.start()
+            helper.ensure_session.assert_called_once()
+            close.assert_not_called()
+            helper.watch.assert_not_called()
+            spawn.assert_called_once()
+            self.assertTrue(adapter._session_prepared)
+
+    def test_prepared_session_failure_cannot_trigger_restart(self):
+        adapter = starrail.StarRailAdapter({}, [])
+        adapter._session_prepared = True
+        with patch.object(adapter, "_wait_once", return_value=(False, "early")), \
+                patch.object(adapter, "_spawn") as spawn, \
+                patch.object(starrail.game_proc, "close") as close:
+            self.assertFalse(adapter.wait(90))
+            close.assert_not_called()
+            spawn.assert_not_called()
+
     def test_retry_uses_remaining_whole_game_budget(self):
         adapter = starrail.StarRailAdapter({}, [])
         clock = [100.0]
@@ -191,10 +259,58 @@ class ZZZRegressionTests(unittest.TestCase):
                 "print('SESSION_ONLY_VERIFIED')\n", encoding="utf-8")
             original = (account_dir / "game_account_config.py").read_bytes()
             result = subprocess.run([sys.executable, str(zzz.SAFE_RUNNER), str(root), "-i", "1"],
-                                    capture_output=True, timeout=10)
+                                    capture_output=True, timeout=10,
+                                    env={**os.environ, "PYTHONIOENCODING": "cp1252"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(b"SESSION_ONLY_VERIFIED", result.stdout)
             self.assertEqual((account_dir / "game_account_config.py").read_bytes(), original)
+
+    def test_runner_imports_shared_helper_and_resumes_fake_engine_after_login(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            account_dir = root / "src" / "one_dragon" / "base" / "config"
+            account_dir.mkdir(parents=True)
+            (account_dir / "game_account_config.py").write_text(
+                "class GameAccountConfig:\n"
+                "    password = property(lambda self: 'fake-saved-secret')\n", encoding="utf-8")
+            (account_dir / "one_dragon_config.py").write_text(
+                "class OneDragonConfig:\n"
+                "    current_instance_force_login = property(lambda self: True)\n", encoding="utf-8")
+            entry = root / "src" / "zzz_od" / "operation" / "enter_game" / "enter_game.py"
+            entry.parent.mkdir(parents=True)
+            entry.write_text(
+                "from types import SimpleNamespace\n"
+                "class EnterGame:\n"
+                "    def check_login_related(self, screen):\n"
+                "        raise AssertionError('native password route was entered')\n"
+                "    def round_by_find_area(self, screen, group, area):\n"
+                "        return SimpleNamespace(is_success=area=='国服-账号密码-新')\n"
+                "    def round_fail(self, message):\n"
+                "        raise AssertionError(message)\n"
+                "    def round_wait(self, message, wait):\n"
+                "        return 'continue-current-engine'\n", encoding="utf-8")
+            launcher = root / "src" / "zzz_od" / "application" / "zzz_application_launcher.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(
+                "import login_helper, sys\n"
+                "from zzz_od.operation.enter_game.enter_game import EnterGame\n"
+                "assert '--hoyo-auto-login' not in sys.argv\n"
+                "login_helper.automation_block_reason=lambda game: ''\n"
+                "login_helper.password_login_allowed=lambda game: True\n"
+                "calls=[]\n"
+                "def safe_fake_login(*args, **kwargs):\n"
+                "    calls.append(args)\n"
+                "    return True, 'session ready'\n"
+                "login_helper.login_once=safe_fake_login\n"
+                "assert EnterGame().check_login_related(None)=='continue-current-engine'\n"
+                "assert len(calls)==1\n"
+                "print('SHARED_LOGIN_ENGINE_CONTINUED')\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(zzz.SAFE_RUNNER), str(root),
+                                     "--hoyo-auto-login", "-i", "1"], capture_output=True,
+                                    timeout=15, env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"SHARED_LOGIN_ENGINE_CONTINUED", result.stdout)
+            self.assertNotIn(b"fake-saved-secret", result.stdout + result.stderr)
 
     def test_password_prompt_is_detected_without_clicking_or_switching(self):
         from adapters.onedragon_safe_runner import guard_login_navigation
@@ -209,6 +325,60 @@ class ZZZRegressionTests(unittest.TestCase):
         guard_login_navigation(Enter)
         self.assertIn("需要手动登录", Enter().check_login_related(None))
         self.assertEqual(calls, [])
+
+    def test_opted_in_password_prompt_uses_shared_helper_and_continues(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 login_once=Mock(return_value=(True, "session ready")))
+        class Enter:
+            def check_login_related(self, screen):
+                raise AssertionError("native login must not run against helper")
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=area == "国服-账号密码-新")
+            def round_fail(self, reason):
+                return "failed:" + reason
+            def round_wait(self, status, wait):
+                return "continue-same-session"
+        guard_login_navigation(Enter, helper=helper, allow_auto_login=True)
+        op = Enter()
+        self.assertEqual(op.check_login_related(None), "continue-same-session")
+        self.assertIn("已尝试一次", op.check_login_related(None))
+        helper.login_once.assert_called_once_with("zzz", "ZenlessZoneZero.exe", max_wait_s=180)
+
+    def test_failed_shared_login_cannot_be_reentered_by_native_retries(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 login_once=Mock(return_value=(False, "verification required")))
+        class Enter:
+            def check_login_related(self, screen):
+                raise AssertionError("native credential path is disabled")
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=area == "国服-账号密码")
+            def round_fail(self, reason):
+                return reason
+        guard_login_navigation(Enter, helper=helper, allow_auto_login=True)
+        op = Enter()
+        self.assertIn("自动登录失败", op.check_login_related(None))
+        self.assertIn("已尝试一次", op.check_login_related(None))
+        helper.login_once.assert_called_once()
+
+    def test_risk_lock_blocks_child_login_before_helper_call(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        helper = SimpleNamespace(automation_block_reason=lambda game: "risk locked",
+                                 password_login_allowed=lambda game: True,
+                                 login_once=Mock())
+        class Enter:
+            def check_login_related(self, screen):
+                raise AssertionError("native login is blocked")
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=area == "国服-账号密码")
+            def round_fail(self, reason):
+                return reason
+        guard_login_navigation(Enter, helper=helper, allow_auto_login=True)
+        self.assertEqual(Enter().check_login_related(None), "risk locked")
+        helper.login_once.assert_not_called()
 
     def test_remembered_session_keeps_normal_enter_path(self):
         from adapters.onedragon_safe_runner import guard_login_navigation

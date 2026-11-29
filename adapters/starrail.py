@@ -288,6 +288,7 @@ class StarRailAdapter:
         self._base = {"name": "", "size": 0}
         self._last_fatal = ""     # 最近一次命中的致命错误原文（wait() 用它决定要不要救登录）
         self._deadline = None
+        self._session_prepared = False
 
     def _is_admin(self) -> bool:
         try:
@@ -297,6 +298,10 @@ class StarRailAdapter:
 
     def start(self):
         self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
+        if login_helper is not None:
+            reason = login_helper.automation_block_reason("starrail")
+            if reason:
+                raise RuntimeError(reason)
         if not EXE.exists():
             raise FileNotFoundError(f"未找到三月七主程序: {EXE}（请先下载 March7thAssistant_full.zip 并解压）")
         write_config(self.cfg, self.targets, self.cfg.get("client_path", ""))
@@ -306,27 +311,31 @@ class StarRailAdapter:
         #   「请在游戏设置内手动切换为 1920x1080 窗口」都没成功（win_guard 的 SetWindowPos
         #   对已运行的全屏游戏同样拉不动）→「游戏分辨率不正确」→ 它自己 terminate+重启 →
         #   12:49:46 起「截图失败：没有找到游戏窗口」×10 → 我们判必死杀进程，整轮 ok=False。
-        kill_game_if_running(self.cfg.get("client_path", ""))
-        # ※ 2026-11-17 已【删除】"预登录"（自己把游戏开起来、登录、再关掉）：
-        #   11-17 12:59:40 它把 StarRail.exe 拉起来，13 秒后 WM_CLOSE，紧接着三月七又启动
-        #   一次 —— 13:00 游戏 SDK 直接判"没有记住的账号"，HKCU 里 MIHOYOSDK_ADL_0 从
-        #   1304 字节掉成 24 字节空值（logs/adl_state.log 有前后指纹）。
-        #   即：启动头一分钟里被关掉会把登录数据写坏。现在一道预登录都不做，
-        #   兜底只交给下面那个后台 watch 线程（游戏已经开着时填表，绝不关它）。
+        if (login_helper is not None and self.cfg.get("auto_login", True) is True
+                and login_helper.password_login_allowed("starrail")):
+            path = self.cfg.get("client_path") or ""
+            if not path:
+                raise ValueError("崩铁自动登录需要配置游戏路径")
+            self._guard = win_guard.watch_async("starrail")
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("崩铁准备阶段已超过总运行时限")
+            ok, message = login_helper.ensure_session(
+                "starrail", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
+                timeout_s=remaining)
+            if not ok:
+                raise RuntimeError("崩铁自动登录未完成：%s" % message)
+            self._session_prepared = True
+            log.info("[March7th] %s；保留同一游戏实例交给引擎", message)
+        elif not kill_game_if_running(self.cfg.get("client_path", "")):
+            raise RuntimeError("崩铁尚未退出，已停止运行以保留当前会话")
+        # 登录准备阶段只使用一个游戏实例，成功后直接接管，不关掉重开。
         log.info("[March7th] 启动完整运行 main ...")
         self._spawn()
-        # 【登录兜底】三月七自己没有账号密码登录能力：一遇到「账号登录过期」就原地卡死
-        #   （2026-11-09 白挂 29 分钟，把绝区零挤掉）。这里起后台线程盯游戏窗口，
-        #   认出登录界面就用账号密码登录一次（绝不用手机验证码）。
-        self._login_stop = threading.Event()
-        if login_helper is not None and self.cfg.get("auto_login", True):
-            try:
-                login_helper.watch("StarRail.exe", "starrail", stop_event=self._login_stop,
-                                   timeout_s=3600, interval_s=3)
-            except Exception as e:   # noqa: BLE001
-                log.warning("[March7th] 登录兜底线程没起来（不影响主流程）: %s", e)
+        # 不在引擎启动后并发填登录表单；那会与它的启动/重试流程争抢焦点。
         # 窗口兜底：整场盯着游戏窗口，任何时候不是 16:9 就拉回 1920x1080
-        self._guard = win_guard.watch_async("starrail")
+        if self._guard is None:
+            self._guard = win_guard.watch_async("starrail")
 
     def _spawn(self):
         """启动三月七，并把它的控制台输出落盘（异常 traceback / 截图报错都在里面）。
@@ -378,12 +387,13 @@ class StarRailAdapter:
             ok, code = self._wait_once(max(1, math.ceil(remaining)))
             if ok:
                 return True
+            if self._session_prepared:
+                log.error("[March7th] 同一会话执行失败，停止重启重试，避免重复登录")
+                return False
             if attempt >= 1 or code not in ("early", "fatal"):
                 return False
             if code == "fatal" and "登录过期" in (self._last_fatal or ""):
-                # ★ 2026-11-26：光重跑没用 —— 账号没登回去，第二趟一定还是同样的崩溃。
-                #   先把游戏关干净、用账号密码登一次（rescue_login 会核对"记住的账号"真的写回），
-                #   成功了再重跑。救不回来就直接判失败，别浪费一小时。
+                # 登录只能由启动前的单次准备处理；途中失效不再关游戏补登。
                 if not self._repair_login():
                     return False
             log.warning("[March7th] 这一趟没干成（%s）—— 重跑一趟（第 2 次）", code)

@@ -15,8 +15,9 @@ import json
 import argparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "OneDragon-ref", "src")
-MODELS = os.path.join(HERE, "OneDragon-ref", "assets", "models", "onnx_ocr", "ppocrv6")
+ONE_DRAGON_DIR = os.path.abspath(os.environ.get("HOYO_ONEDRAGON_DIR") or os.path.join(HERE, "OneDragon-ref"))
+SRC = os.path.join(ONE_DRAGON_DIR, "src")
+MODELS = os.path.join(ONE_DRAGON_DIR, "assets", "models", "onnx_ocr", "ppocrv6")
 sys.path.insert(0, SRC)
 
 _engine = None
