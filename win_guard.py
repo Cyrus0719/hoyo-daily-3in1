@@ -78,6 +78,8 @@ def is_16_9(size, tol: float = 0.02) -> bool:
     if not size:
         return False
     w, h = size
+    if w <= 0 or h <= 0:
+        return False
     return abs(w / float(h) - 16 / 9.0) < tol
 
 

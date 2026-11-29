@@ -4,17 +4,18 @@
 # 也可以直接双击 panel.bat 用面板改，改完点保存。
 # ============================================================
 
-# 登录兜底：掉登录时自动用【账号密码登录】（绝不走手机验证码）
-#   账号密码放 config/accounts.yaml（.gitignore 已排除，里面是明文，别提交/别外传）
-#   想关掉某款游戏的自动登录：在该游戏段落里加一行 auto_login: false
-#   原神/崩铁：程序盯着登录界面自己填；绝区零：写进 OneDragon 自己的 game_account.yml
+# 默认只使用游戏已保存的登录会话。掉登录、验证码、风控请手动处理。
+# 不删除或恢复旧登录密文。自动密码登录为可选功能，默认关闭；
+# 即使手动启用，也只允许单次提交，且跨游戏共用持久冷却/风险锁。
+# 绝区零经本项目启动时只用已有会话，不由上游反复提交账号密码。
+auto_login: false
 #
 # 总控
 scheduler:
   enabled: true
   daily_time: "07:30"                    # 建议的每日时间（真正的定时由面板“保存定时”写入系统计划任务）
   run_order: [genshin, starrail, zzz]    # 依次运行顺序
-  timeout_minutes: 120                   # 单次总超时，防止卡死
+  timeout_minutes: 120                   # 每款游戏总时限（分钟，包含重试）；优雅退出另留时间
 
 # 可选：工具路径。默认 <项目根>/tools/... 与 <项目根>/OneDragon-ref
 # 也可用环境变量 HOYO_BETTERGI_DIR / HOYO_MARCH7TH_DIR / HOYO_ONEDRAGON_DIR 覆盖

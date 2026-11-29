@@ -40,13 +40,15 @@ def _run(cmd, timeout=30):
         return None
 
 
-def pids(exe: str) -> list:
+def pids(exe: str):
     """exe 对应的所有进程 PID（tasklist CSV 输出解析，避免中文系统编码问题）。"""
     if not exe:
         return []
     r = _run(["tasklist", "/FI", "IMAGENAME eq " + exe, "/FO", "CSV", "/NH"])
-    if r is None or not r.stdout:
-        return []
+    if r is None or r.returncode != 0:
+        return None
+    if not r.stdout:
+        return None
     out = r.stdout.decode("mbcs", "replace")
     want = exe.lower()
     found = []
@@ -61,7 +63,8 @@ def pids(exe: str) -> list:
 
 
 def running(exe: str) -> bool:
-    return bool(pids(exe))
+    found = pids(exe)
+    return True if found is None else bool(found)
 
 
 class _FILETIME(ctypes.Structure):
@@ -102,7 +105,8 @@ def age_s(pid: int):
 
 
 def ages(exe: str) -> list:
-    return [age_s(p) for p in pids(exe)]
+    found = pids(exe)
+    return [None] if found is None else [age_s(p) for p in found]
 
 
 def wait_gone(exe: str, timeout_s: int = 90) -> bool:
@@ -142,8 +146,12 @@ def close(exe: str, grace_s: int = 45, force_after_s: int = 180,
     while min_age_s > 0 and time.time() < end:
         if not running(exe):
             return True
-        a = [x for x in ages(exe) if x is not None]
-        if not a or min(a) >= min_age_s:
+        current_ages = ages(exe)
+        if not current_ages or any(a is None for a in current_ages):
+            log.warning("[proc] %s 的进程年龄无法确认，保留游戏，停止关闭", exe)
+            return False
+        a = current_ages
+        if min(a) >= min_age_s:
             break
         log.info("[proc] %s 才启动 %.0f 秒，先等它到 %d 秒再关"
                  "（启动头一分钟里被关掉会写坏登录态，2026-11-17 实测）",
@@ -151,20 +159,23 @@ def close(exe: str, grace_s: int = 45, force_after_s: int = 180,
         time.sleep(3)
     if not running(exe):
         return True
-    young = [a for a in ages(exe) if a is not None]
+    young = ages(exe)
+    if not young or any(a is None for a in young) or (min_age_s > 0 and min(young) < min_age_s):
+        log.warning("[proc] %s 未达到安全关闭条件，保留游戏", exe)
+        return False
     log.info("[proc] %s 正在运行（已存活 %s 秒），先发 WM_CLOSE 让它自己退",
              exe, ("%.0f" % min(young)) if young else "未知")
     _run(["taskkill", "/IM", exe])                      # 不带 /F = WM_CLOSE
     if wait_gone(exe, grace_s):
         log.info("[proc] %s 已优雅退出（%.1f 秒）", exe, time.time() - t0)
         return True
-    now_ages = [a for a in ages(exe) if a is not None]
-    if not now_ages or min(now_ages) < force_after_s:
+    now_ages = ages(exe)
+    if not now_ages or any(a is None for a in now_ages) or min(now_ages) < force_after_s:
         log.warning("[proc] %s 没在 %s 秒内优雅退出，但它才启动 %s 秒（< %s）——"
                     "拒绝强杀：强杀刚启动的游戏有写坏本地缓存/登录态的风险"
                     "（2026-11-13 原神要求重新登录就是这个原因）。本次按「游戏还开着」处理。",
                     exe, grace_s,
-                    ("%.0f" % min(now_ages)) if now_ages else "未知（取不到）",
+                    ("%.0f" % min(now_ages)) if now_ages and all(a is not None for a in now_ages) else "未知（取不到）",
                     force_after_s)
         return False
     log.warning("[proc] %s 已存活 %.0f 秒仍未退出 → 强制结束", exe, min(now_ages))

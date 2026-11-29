@@ -10,8 +10,10 @@
 import ctypes
 import datetime
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -83,10 +85,12 @@ def _launch(exe: Path, args: str, cwd: Path):
     返回 Popen（只有管理员直启才有）；调用方拿它取退出码 —— 早退时退出码能区分
     "被系统杀掉/崩掉" 和 "引擎自己决定收工"（2026-11-13 起记录，以前什么都没留下）。"""
     if _is_admin():
-        proc = subprocess.Popen([str(exe), args], cwd=str(cwd))
+        proc = subprocess.Popen([str(exe), *shlex.split(args, posix=False)], cwd=str(cwd))
         log.info("[BetterGI] 管理员上下文中直接启动（无 UAC）")
         return proc
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", str(exe), args, str(cwd), 1)
+    if rc <= 32:
+        raise OSError("BetterGI 提权启动失败（可能已取消 UAC），错误码 %s" % rc)
     log.info("[BetterGI] 非提权上下文 runas 启动 rc=%s（UAC 一次，>32=成功）", rc)
     return None
 
@@ -435,7 +439,8 @@ def _new_log_text(max_bytes: int = 300_000) -> str:
     if _LOG_BASE["name"] and newest.name == _LOG_BASE["name"]:
         try:
             with open(newest, "rb") as fp:
-                fp.seek(min(_LOG_BASE["size"], newest.stat().st_size))
+                offset = max(0, _LOG_BASE["size"])
+                fp.seek(offset if offset <= newest.stat().st_size else 0)
                 return fp.read().decode("utf-8", errors="ignore")
         except Exception:
             return ""
@@ -647,9 +652,17 @@ class BetterGIAdapter:
         self._last_elapsed = 0.0   # 上一趟跑了多少秒（用来识别"10 秒就收工"的早退）
         self._game_log_base = -1   # 原神自己 output_log.txt 的基线（查本地登录缓存有没有坏）
         self._run_started_at = time.time()   # 本次开跑时刻（判断游戏日志是不是这次写的）
+        self._deadline = None
 
     def _run_one_dragon(self, target: dict, timeout_s: int, idx: int, override: dict = None) -> None:
         """起一趟一条龙并等它跑完。"""
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                self.failed = True
+                log.error("[BetterGI] 本款游戏的总运行时限已用完，不再启动新一趟")
+                return
+            timeout_s = min(timeout_s, max(1, math.ceil(remaining)))
         cfg_path = make_one_dragon_config("genshin", self.cfg, target, self.batch, idx,
                                           switch_override=override)
         name = cfg_path.stem
@@ -664,6 +677,9 @@ class BetterGIAdapter:
         code = self.proc.poll() if self.proc is not None else None
         if code is not None:
             log.info("[BetterGI] 引擎退出码 %s（本趟耗时 %.1f 秒）", code, self._last_elapsed)
+            if code != 0:
+                log.error("[BetterGI] 引擎异常退出，本次判定失败")
+                self.failed = True
         if not ok:
             log.error("[BetterGI] 配置 %s 超时（本次视为失败，别再报 ok=True）", name)
             self.failed = True
@@ -680,6 +696,7 @@ class BetterGIAdapter:
         global _HEAL_ADDED, _LOGIN_CACHE_BROKEN
         _HEAL_ADDED = []
         _LOGIN_CACHE_BROKEN = False
+        self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
         kill_bettergi_if_running()   # 保证单实例（startOneDragon 参数走激活流程）
         if not kill_game_if_running(self.cfg.get("client_path", "")):
             log.warning("[BetterGI] 游戏进程还开着，而且是刚启动的（拒绝强杀）；"
@@ -724,7 +741,7 @@ class BetterGIAdapter:
         #   只重试一次，避免无限循环。
         # 早退（< 3 分钟就自己收工）也算"值得重试"：2026-11-13 那两趟分别只活了 10 秒和 1.4 秒，
         #   日志里一个失败特征都没留下，_should_retry() 看不出来，于是只跑一趟就放弃了。
-        if self.failed and not _LOGIN_CACHE_BROKEN and (_should_retry() or self._last_elapsed < 180):
+        if self.failed and not _LOGIN_CACHE_BROKEN and time.monotonic() < self._deadline and (_should_retry() or self._last_elapsed < 180):
             log.warning("[BetterGI] 第一趟没有跑完（耗时 %.0f 秒），准备重试一次"
                         "（先杀干净引擎和游戏，等它彻底退出，重置日志基线）", self._last_elapsed)
             kill_bettergi_if_running()
@@ -739,7 +756,7 @@ class BetterGIAdapter:
                 log.error("[BetterGI] 游戏进程没退干净 → 放弃第二趟（不再连环快开快关游戏，"
                           "那正是写坏原神登录缓存的原因）")
             else:
-                time.sleep(45)
+                time.sleep(min(45, max(0, self._deadline - time.monotonic())))
                 _log_baseline()
                 self._game_log_base = _game_log_size()
                 self.failed = False
@@ -807,9 +824,14 @@ class BetterGIAdapter:
         """等待引擎完成。修复：runas 是异步的，若进程还未出现就判'完成'会误杀刚拉起的引擎。
         逻辑：启动宽限期内等待进程出现(seen=True)；只有 seen=True 后进程消失(或出现完成标记)才算完成。"""
         def _running() -> bool:
-            r = _run_hidden(["tasklist", "/FI", "IMAGENAME eq BetterGI.exe"],
-                               capture_output=True, text=True)
-            return "BetterGI.exe" in r.stdout
+            try:
+                r = _run_hidden(["tasklist", "/FI", "IMAGENAME eq BetterGI.exe"],
+                                capture_output=True, text=True)
+                if r.returncode != 0:
+                    return True
+                return "bettergi.exe" in (r.stdout or "").lower()
+            except OSError:
+                return True
 
         end = time.time() + timeout_s
         start = time.time()

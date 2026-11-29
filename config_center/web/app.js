@@ -36,7 +36,7 @@
     { id: 'zzz', title: '绝区零', sub: 'OneDragon：体力计划、战斗、账号', ic: '❖' },
     { sect: '系统' },
     { id: 'schedule', title: '定时与运行', sub: '每天几点跑、运行顺序、立即运行一次', ic: '⏱' },
-    { id: 'accounts', title: '账号与登录', sub: '掉登录时自动填账号密码（绝不用验证码）', ic: '⌘' },
+    { id: 'accounts', title: '账号与登录', sub: '登录保护状态、账号设置与手动处理指引', ic: '⌘' },
     { id: 'tools', title: '工具', sub: '下载 / 更新 / 单独启动三个上游程序', ic: '⤓' },
     { id: 'help', title: '帮助与排查', sub: '配置在哪、日志在哪、上游文档在哪：一键打开', ic: '⌕' },
     { sect: '高级' },
@@ -63,7 +63,15 @@
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
 
   function getJSON(p) {
-    return fetch(API + p, { cache: 'no-store' }).then(function (r) { return r.json(); });
+    return fetch(API + p, { cache: 'no-store' }).then(async function (r) {
+      var data;
+      try { data = await r.json(); }
+      catch (e) { throw new Error('服务器响应不是有效 JSON（HTTP ' + r.status + '），请重新打开配置中心。'); }
+      if (!r.ok || (data && data.ok === false)) {
+        throw new Error((data && (data.error || data.msg)) || ('请求失败：HTTP ' + r.status));
+      }
+      return data;
+    });
   }
 
   function postJSON(p, body) {
@@ -84,7 +92,7 @@
 
   function fail(r) {
     if (r && r.ok === false) {
-      toast((r.error || '操作失败') + (r.detail ? '\n' + String(r.detail).split('\n')[0] : ''), 'err');
+      toast((r.error || r.msg || '操作失败') + (r.detail ? '\n' + String(r.detail).split('\n')[0] : ''), 'err');
       return true;
     }
     return false;
@@ -127,10 +135,23 @@
 
   async function saveAll() {
     if (!S.pending.size) return;
+    if (S.saving) return;
+    S.saving = true;
+    try {
     var groups = {};
     S.pending.forEach(function (o) { (groups[o.fid] = groups[o.fid] || []).push(o); });
     var msgs = [], bad = false;
     var fids = Object.keys(groups);
+    function acknowledge(items) {
+      items.forEach(function (item) {
+        var key = item.fid + '|' + item.path;
+        if (S.pending.get(key) === item) S.pending.delete(key);
+      });
+      S.treeCache = {};
+      S.ours = null;
+      S.summary = null;
+      updateSaveBar();
+    }
     for (var i = 0; i < fids.length; i++) {
       var fid = fids[i], items = groups[fid], r;
       if (fid === 'accounts') {
@@ -142,6 +163,7 @@
         });
         r = await postJSON('/accounts', payload);
         if (fail(r)) { bad = true; continue; }
+        acknowledge(items);
         msgs.push('账号已保存');
         continue;
       }
@@ -150,14 +172,14 @@
         var rest = items.filter(function (x) { return x.path !== 'scheduler.daily_time'; });
         if (dt) {
           r = await postJSON('/schedule', { daily_time: dt.value });
-          if (fail(r)) bad = true; else msgs.push(r.msg || '每日时间已保存');
+          if (fail(r)) bad = true; else { acknowledge([dt]); msgs.push(r.msg || '每日时间已保存'); }
         }
         if (rest.length) {
           r = await postJSON('/save', {
             fid: 'ours', note: '配置中心',
             ops: rest.map(function (x) { return { op: 'set', path: x.path, value: x.value }; })
           });
-          if (fail(r)) bad = true; else msgs.push('总控配置已保存');
+          if (fail(r)) bad = true; else { acknowledge(rest); msgs.push('总控配置已保存'); }
         }
         continue;
       }
@@ -166,11 +188,11 @@
         ops: items.map(function (x) { return { op: 'set', path: x.path, value: x.value }; })
       });
       if (fail(r)) { bad = true; continue; }
+      acknowledge(items);
       msgs.push(fidLabel(fid) + ' 已保存' + (r.backup ? '（备份 ' + r.backup + '）' : ''));
       S.treeCache = {};
     }
     if (!bad) {
-      S.pending.clear();
       updateSaveBar();
       S.summary = null;
       markSaved();
@@ -178,6 +200,12 @@
       toast(msgs.join('\n'), 'ok');
     } else {
       toast('部分内容保存失败，未保存的修改还留着', 'err');
+    }
+    } catch (e) {
+      toast('保存未完成：' + (e.message || String(e)) + '。未保存的修改已保留，请重试。', 'err');
+    } finally {
+      S.saving = false;
+      updateSaveBar();
     }
   }
 
@@ -922,7 +950,7 @@
 
     var nc = card('第一次跑之前，必须知道的几件事');
     ['· 每天到点由 Windows 计划任务启动（任务名 HoYoDaily），跑完自动关游戏、把屏幕模式恢复成你自己玩的设置。',
-      '· 你要做的只有一件事：偶尔确认游戏还能登录。掉登录时程序会用你填的账号密码自动登（绝不用手机验证码），滑块验证码挡路就只能手动登一次。',
+      '· 首次登录请使用游戏官方界面。密码登录辅助默认关闭；遇到验证码、密码错误或风险提示后应手动处理，程序不会反复提交密码。',
       '· BetterGI 官方就是需要管理员权限的，第一次跑之前留意一下有没有 UAC 弹窗没点。',
       '· 想先验一个游戏：去「定时与运行」点「只跑原神 / 只跑崩铁 / 只跑绝区零」，比等第二天早上快。'
     ].forEach(function (line) { nc.appendChild(hint(line)); });
@@ -933,13 +961,28 @@
   /* ------------------------------------------------------------------ 总览 */
   function gameBadge(last) {
     if (!last) return badge('还没跑过', 'dim');
+    if (last.status === 'blocked') return badge('已阻止运行', 'warn');
+    if (last.status === 'skip') return badge('已跳过', 'dim');
     return badge(last.ok ? '成功' : '失败', last.ok ? 'ok' : 'err');
+  }
+
+  function loginNotice(v, data) {
+    var state = data.login || {};
+    if (!data.paused && !state.paused && !state.blocked) return;
+    var c = card(state.blocked ? '登录保护已锁定' : '自动运行已暂停');
+    c.appendChild(hint(state.reason || '暂停状态会阻止计划任务和立即运行。请先手动确认账号可以正常登录。'));
+    c.appendChild(hint('请使用游戏官方界面处理密码、验证码或安全验证。修改账号密码或开关不会自动解除暂停与风险锁。'));
+    if (S.page !== 'accounts') c.appendChild(buttons([
+      { text: '查看账号与登录', onClick: function () { go('accounts'); } }
+    ]));
+    v.appendChild(c);
   }
 
   async function pageOverview(v) {
     clear(v);
     var s = await getJSON('/summary');
     S.summary = s;
+    loginNotice(v, s);
     $('#footState').textContent = '每天 ' + (s.daily_time || '--:--') + ' 自动运行';
 
     var st = card('运行状态');
@@ -1773,6 +1816,7 @@
     clear(v);
     var s = await getJSON('/summary');
     S.summary = s;
+    loginNotice(v, s);
     var ours = await loadOurs();
     var sc = ours.scheduler || {};
 
@@ -1858,11 +1902,17 @@
     clear(v);
     var a = await getJSON('/accounts');
     var ours = await loadOurs();
-    var c1 = card('账号与密码', '掉登录时程序会在登录界面自动填账号密码。滑块/图形验证码没法自动过，遇到会截图并提示你手动登一次。' +
+    loginNotice(v, a);
+    var status = a.login || {};
+    var lc = card('登录保护状态', status.enabled ? '密码登录辅助已启用，仍受冷却与风险锁限制。' : '密码登录辅助已关闭。游戏已有登录态仍可正常复用。');
+    lc.appendChild(hint(status.reason || '首次登录或登录失效时，请先手动打开官方游戏客户端确认状态。'));
+    lc.appendChild(hint('本项目只观察本地登录记录，不按长度判断是否有效，也不自动删除或恢复旧登录凭据。'));
+    v.appendChild(lc);
+    var c1 = card('账号与密码', '密码登录辅助默认关闭；填写账号不会自动开启辅助，也不会解除暂停或风险锁。遇到验证码和风险提示时请手动处理。' +
       '密码明文保存在本机 config/accounts.yaml（已加进 .gitignore，不会进 GitHub）。');
     var tb = el('table', 'tb');
     var thr = el('tr');
-    ['游戏', '账号', '密码', '掉登录自动登录', '每天自动跑'].forEach(function (h) {
+    ['游戏', '账号', '密码', '单游戏允许（需全局启用）', '每天自动跑'].forEach(function (h) {
       thr.appendChild(el('th', null, h));
     });
     tb.appendChild(thr);
@@ -1896,7 +1946,8 @@
       var td3 = el('td', 'c');
       var gf = ((ours.games || {})[g.game] || {}).fields || {};
       var al = gf.auto_login ? gf.auto_login.value : true;
-      td3.appendChild(switchBox('ours', 'games.' + g.game + '.auto_login', al));
+      if (status.enabled) td3.appendChild(switchBox('ours', 'games.' + g.game + '.auto_login', al));
+      else td3.appendChild(badge(status.blocked ? '风险锁定' : '辅助关闭', 'dim'));
       tr.appendChild(td3);
       var td4 = el('td', 'c');
       var en = gf.enabled ? gf.enabled.value : true;
@@ -1905,13 +1956,16 @@
       tb.appendChild(tr);
     });
     c1.appendChild(tb);
-    c1.appendChild(hint('留空的输入框不会改动已保存的值。'));
+    c1.appendChild(hint('留空的输入框不会改动已保存的值。全局默认关闭；每款游戏的允许开关不会解除风险锁或 24 小时提交限制，实际状态以上方为准。'));
+    if (!status.enabled && !status.blocked && !status.paused) {
+      c1.appendChild(hint('如需密码辅助，请先确认官方客户端能正常登录，再到「全部配置 → 总控配置」显式启用 auto_login。已有登录态可直接使用，无需填写密码。'));
+    }
     v.appendChild(c1);
 
     var c2 = card('怎么算『登录界面』');
-    c2.appendChild(hint('程序不靠固定坐标：先截图，用 OCR 找『登录 / 进入游戏 / Login』这类文字和账号、密码输入框，' +
-      '找到才动手；已经进游戏就什么都不做。所以不会在你玩的时候乱点。\n' +
-      '失败截图存在 logs/login/ 下，方便排查。'));
+    c2.appendChild(hint('启用辅助后，程序先截图并用 OCR 确认登录界面；识别不清、窗口被遮挡或焦点不对时停止操作。\n' +
+      '出现验证码、密码错误或账号风险提示后停止提交；请用游戏官方界面完成处理，不要反复尝试旧密码。\n' +
+      '排查日志和截图可能含个人信息，分享前请先遮盖。'));
     v.appendChild(c2);
   }
 

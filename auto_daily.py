@@ -12,6 +12,9 @@
 #   python auto_daily.py genshin         # 只跑指定游戏
 #   python auto_daily.py --dry-run       # 只打印计划，不真正执行
 import sys, os, time, json, subprocess, logging
+import argparse
+import math
+import tempfile
 from pathlib import Path
 
 
@@ -35,26 +38,21 @@ import game_proc   # noqa: E402  温和关闭游戏进程（先礼后兵，见 g
 CONFIG = BASE / "config" / "daily_config.yaml"
 LOG_DIR = BASE / "logs"
 LOCK_FILE = BASE / "_auto_daily.lock"
+PAUSE_FILE = LOG_DIR / "PAUSED"
+GAME_KEYS = ("genshin", "starrail", "zzz")
+GAME_EXES = {"genshin": "YuanShen.exe", "starrail": "StarRail.exe", "zzz": "ZenlessZoneZero.exe"}
+_INSTANCE_LOCK = None
 
 
 def _acquire_single_instance_lock() -> bool:
-    """单实例锁：已有实例在运行时直接退出（防止同时启动多个游戏/工具打架）。"""
-    try:
-        if LOCK_FILE.exists():
-            try:
-                old = int(LOCK_FILE.read_text(encoding="utf-8").strip() or "0")
-            except Exception:
-                old = 0
-            if old:
-                import ctypes
-                h = ctypes.windll.kernel32.OpenProcess(0x1000, False, old)
-                if h:
-                    ctypes.windll.kernel32.CloseHandle(h)
-                    return False   # 旧实例仍活着
-        LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
-        return True
-    except Exception:
-        return True
+    """持有操作系统文件锁，避免同时检查 PID 再写文件的竞态。"""
+    global _INSTANCE_LOCK
+    from instance_lock import InstanceLock
+    lock = InstanceLock(LOCK_FILE)
+    if not lock.acquire():
+        return False
+    _INSTANCE_LOCK = lock
+    return True
 
 import yaml
 import display_mode
@@ -72,8 +70,51 @@ def setup_log():
 
 
 def load_config():
-    with open(CONFIG, "r", encoding="utf-8") as fp:
-        return yaml.safe_load(fp)
+    # 预览也能在全新安装上运行，而且不创建/覆盖用户文件。
+    path = CONFIG if CONFIG.exists() else CONFIG.with_name("daily_config.example.yaml")
+    try:
+        with path.open("r", encoding="utf-8-sig") as fp:
+            cfg = yaml.safe_load(fp)
+    except yaml.YAMLError as exc:
+        # YAML 异常会附带原文，可能含账号密码；这里只报告位置。
+        mark = getattr(exc, "problem_mark", None)
+        where = "第 %d 行" % (mark.line + 1) if mark else "语法错误"
+        raise ValueError("总控配置 YAML 无法解析（%s）" % where) from None
+    if not isinstance(cfg, dict):
+        raise ValueError("总控配置必须是键值对象")
+    for key in ("scheduler", "games"):
+        if key in cfg and not isinstance(cfg[key], dict):
+            raise ValueError("%s 必须是键值对象" % key)
+    scheduler = cfg.get("scheduler", {})
+    if "enabled" in scheduler and not isinstance(scheduler["enabled"], bool):
+        raise ValueError("scheduler.enabled 必须是 true 或 false")
+    for key, default in (("timeout_minutes", 90), ("min_uptime_minutes", 6), ("boot_wait_max_minutes", 15)):
+        value = scheduler.get(key, default)
+        if value is None and key != "timeout_minutes":
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (key == "timeout_minutes" and value == 0):
+            raise ValueError("scheduler.%s 必须是有效的%s数" % (key, "正" if key == "timeout_minutes" else "非负"))
+    order = scheduler.get("run_order", list(GAME_KEYS))
+    if not isinstance(order, list) or any(g not in GAME_KEYS for g in order):
+        raise ValueError("scheduler.run_order 只能包含 genshin、starrail、zzz")
+    if len(order) != len(set(order)):
+        raise ValueError("scheduler.run_order 不能重复运行同一款游戏")
+    for key, game in cfg.get("games", {}).items():
+        if key not in GAME_KEYS:
+            raise ValueError("games 包含未知游戏")
+        if not isinstance(game, dict):
+            raise ValueError("games.%s 必须是键值对象" % key)
+        if "enabled" in game and not isinstance(game["enabled"], bool):
+            raise ValueError("games.%s.enabled 必须是 true 或 false" % key)
+        targets = game.get("targets", [])
+        if not isinstance(targets, list) or any(not isinstance(t, dict) for t in targets):
+            raise ValueError("games.%s.targets 必须是目标对象列表" % key)
+        if not isinstance(game.get("display", {}), dict):
+            raise ValueError("games.%s.display 必须是键值对象" % key)
+        timeout = game.get("timeout_minutes", scheduler.get("timeout_minutes", 90))
+        if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("games.%s.timeout_minutes 必须是正数" % key)
+    return cfg
 
 
 # ---------------- 每款游戏的"引擎适配器" ----------------
@@ -98,127 +139,110 @@ class EngineAdapter:
 
 
 # ---------------- 通用运行逻辑 ----------------
+def _automation_block_reason(game_key):
+    import login_helper
+    return login_helper.automation_block_reason(game_key)
+
+
 def run_game(game_key, games_cfg, dry_run=False):
     g = games_cfg.get(game_key)
-    if not g or not g.get("enabled", True):
+    if g is None or not g.get("enabled", True):
         print(f"[skip] {game_key}: disabled")
         return "skip"
     targets = [t for t in g.get("targets", []) if t.get("enabled", True)]
-    def _label(t):
-        n = t.get("name") or t.get("mission_name") or t.get("mission_type") or "?"
-        return f"{n}x{t.get('runs', 0)}"
-    print(f"[plan] {game_key} ({g.get('name')}): targets={[_label(t) for t in targets]}")
+    labels = [str(t.get("name") or t.get("mission_name") or t.get("mission_type") or "?")
+              + "x" + str(t.get("runs", 0)) for t in targets]
+    print(f"[plan] {game_key} ({g.get('name', game_key)}): targets={labels}")
     if dry_run:
         return "dry-run"
 
     disp = g.get("display", {})
     snap = None
+    snap_src = "current"
     adl_watch = None
-    adapter = build_adapter(game_key, g, targets)
+    adapter = None
+    started = False
+    result = "error"
+    exe = Path(g.get("client_path") or GAME_EXES[game_key]).name
     try:
-        if disp.get("auto_switch_window", True):
-            # 优先用"用户档案"里的设置：当前注册表若是上次自动化残留(1920x1080窗口化)，
-            # 用它当恢复目标只会把窗口化一路传下去（踩过的坑）。
-            snap, snap_src = display_mode.snapshot_for_restore(game_key)
-            log.info("[%s] 屏幕设置快照来源=%s", game_key, snap_src)
-            display_mode.set_windowed(game_key,
-                                      int(disp.get("auto_width", 1920)),
-                                      int(disp.get("auto_height", 1080)))
-            log.info("[%s] 已切换为窗口化", game_key)
-        # 登录态守护（2026-11-23 新增）：游戏自己把「记住的账号」(MIHOYOSDK_ADL*)
-        # 写坏/写空时，用最近一份又新又小的快照恢复；健康时顺手留一份快照。
-        # 查明的机制：这个值每次启动游戏会变长，长到游戏自己解析不了就整段清空。
-        _adl = {}
+        reason = _automation_block_reason(game_key)
+        if reason:
+            log.error("[%s] 执行结束 ok=False：%s", game_key, reason)
+            return "blocked"
+        if game_proc.running(exe):
+            log.error("[%s] 执行结束 ok=False：游戏已经在运行，请先退出游戏后再启动每日流程", game_key)
+            return "busy"
+        adapter = build_adapter(game_key, g, targets)
+        # 只读观察。密文长度既不能证明凭据有效，也不能证明它已经损坏。
         try:
             import adl_guard
-            _adl = adl_guard.check_and_repair(game_key, log=log)
-            if _adl.get("needs_login"):
-                log.warning("[%s] 登录态守护：记住的账号不可用（%s / %d 字节），已备份并清掉，"
-                            "这趟先登录一次", game_key, _adl.get("before"), _adl.get("size") or 0)
-            elif _adl.get("action") != "none":
-                log.warning("[%s] 登录态守护：动作=%s 快照=%s", game_key,
-                            _adl.get("action"), _adl.get("snapshot") or "-")
-        except Exception as e:
-            log.warning("[%s] 登录态守护失败（不影响本次运行）: %s", game_key, e)
-        # 登录态监视：跑这一款期间每 10 秒比一次"记住的账号"指纹，
-        # 一变就在日志里写明是谁被动过（2026-11-17 靠它抓到"预登录清空崩铁登录态"）
+            adl_guard.check_and_repair(game_key, log=log)
+        except Exception as exc:
+            log.warning("[%s] 登录记录只读诊断不可用：%s", game_key, type(exc).__name__)
+        if disp.get("auto_switch_window", True):
+            snap, snap_src = display_mode.snapshot_for_restore(game_key)
+            display_mode.set_windowed(game_key, int(disp.get("auto_width", 1920)),
+                                      int(disp.get("auto_height", 1080)))
+            log.info("[%s] 已切换为窗口化（恢复来源=%s）", game_key, snap_src)
         try:
             import login_helper
             adl_watch = login_helper.start_adl_watch(game_key)
         except Exception:
-            adl_watch = None
-        # 【登录抢救】2026-11-24：原神和崩铁的上游都没有"账号密码登录"（只有绝区零的
-        #   OneDragon 自带），一旦「记住的账号」坏了，引擎只会干等到超时 —— 11-24 12:02
-        #   BetterGI 连着两趟只跑 6~7 秒就收工，树脂一点没刷。所以在起引擎之前，
-        #   只要确认账号已经不可用，就自己把游戏拉起来登录一次、校验记录写回、再优雅关掉。
-        #   绝区零跳过：它 11-24 12:19 被清空后 10 秒内自己就登回去了。
-        if _adl.get("needs_login") and game_key in ("genshin", "starrail"):
-            try:
-                import login_helper
-                import win_guard
-                client = str(g.get("client_path") or "")
-                exe = Path(client).name if client else win_guard.GAME_EXE.get(game_key, "")
-                ok_lg, msg_lg = login_helper.rescue_login(
-                    game_key, exe,
-                    launch_cmd=[client] if client else None,
-                    cwd=Path(client).parent if client else None)
-                if ok_lg:
-                    log.warning("[%s] 登录抢救成功：%s", game_key, msg_lg)
-                else:
-                    log.error("[%s] 登录抢救失败：%s —— 引擎这趟多半跑不动，"
-                              "需要你手动打开游戏登录一次", game_key, msg_lg)
-            except Exception as e:   # noqa: BLE001
-                log.error("[%s] 登录抢救异常（继续跑引擎）: %s", game_key, e)
+            pass
+        # 不做额外的预登录/收尾补登，避免一趟每日流程反复启动游戏与提交密码。
+        started = True
         adapter.start()
         log.info("[%s] 引擎已启动，等待完成…", game_key)
         ok = adapter.wait(timeout_s=int(g.get("timeout_minutes", 90) * 60))
-        log.info("[%s] 执行结束 ok=%s", game_key, ok)
-        try:
-            import login_helper
-            login_helper.snapshot_adl("after-%s(%s)" % (game_key, "ok" if ok else "fail"))
-        except Exception:
-            pass
-        return "ok" if ok else "timeout"
-    except Exception as e:
-        log.exception("[%s] 执行异常: %s", game_key, e)
-        return "error"
+        result = "ok" if ok else "failed"
+    except Exception as exc:
+        log.error("[%s] 执行异常：%s", game_key, str(exc))
+        result = "error"
     finally:
-        try:
-            if adl_watch is not None:
+        if adl_watch is not None:
+            try:
                 adl_watch.stop()
-        except Exception:
-            pass
-        try:
-            adapter.stop()
-        except Exception:
-            pass
-        # ★ 顺序很重要：先杀游戏并等它彻底退出（Unity 退出瞬间会回写注册表），再恢复屏幕设置。
-        #   反过来做的话，游戏退出时会把窗口化又写回去 —— 用户第二天自己开游戏就是窗口。
-        if not kill_game(g.get("client_path")):
-            log.warning("[%s] 游戏进程没能优雅关闭（见上一行警告）；仍然恢复屏幕设置，"
-                        "之后由收尾保险再检查一次", game_key)
-        # 游戏退干净后再留一份登录态快照（退出时游戏还会回写一次，所以放在 kill 之后）
-        try:
-            import adl_guard
-            adl_guard.save_snapshot(game_key, "after-run")
-        except Exception:
-            pass
-        # 引擎/游戏都退干净后，给适配器一个收尾机会（例如绝区零换回用户的全屏显示档）
-        try:
-            hook = getattr(adapter, "after_kill", None)
-            if callable(hook):
-                hook()
-        except Exception as e:
-            log.warning("[%s] after_kill 钩子失败: %s", game_key, e)
-        if snap is not None:
-            display_mode.restore(game_key, snap)
-            log.info("[%s] 已恢复用户屏幕模式(来源=%s)", game_key, snap_src)
-            after = display_mode.snapshot(game_key)
-            if display_mode.is_automation_state(after, game_key):
-                log.warning("[%s] 恢复后仍是自动化状态，用用户档案再修一次", game_key)
-                prof = display_mode.user_state(game_key)
-                if prof:
-                    display_mode.restore(game_key, prof)
+                adl_watch.join(timeout=2)
+            except Exception:
+                pass
+        closed = True
+        if started:
+            try:
+                adapter.stop()
+            except Exception as exc:
+                log.warning("[%s] 引擎收尾失败：%s", game_key, exc)
+                result = "error"
+            closed = kill_game(g.get("client_path") or GAME_EXES[game_key])
+            if not closed:
+                log.warning("[%s] 游戏仍在运行，暂不覆盖它的显示配置", game_key)
+                result = "error"
+            if closed:
+                try:
+                    hook = getattr(adapter, "after_kill", None)
+                    if callable(hook):
+                        hook()
+                except Exception as exc:
+                    log.warning("[%s] 显示档收尾失败：%s", game_key, exc)
+                    result = "error"
+        if snap is not None and game_proc.running(exe):
+            closed = False
+            result = "error"
+            log.warning("[%s] 游戏仍在运行，跳过显示恢复，请在退出游戏后手动检查显示设置", game_key)
+        if snap is not None and closed:
+            try:
+                display_mode.restore(game_key, snap)
+                log.info("[%s] 已恢复用户屏幕模式(来源=%s)", game_key, snap_src)
+            except Exception as exc:
+                log.error("[%s] 恢复显示配置失败：%s", game_key, exc)
+                result = "error"
+        if started:
+            try:
+                import login_helper
+                login_helper.snapshot_adl("after-%s(%s)" % (game_key, result))
+            except Exception:
+                pass
+    log.info("[%s] 执行结束 ok=%s（%s）", game_key, result == "ok", result)
+    return result
 
 
 def kill_game(client_path):
@@ -231,6 +255,8 @@ def kill_game(client_path):
     先 WM_CLOSE 让游戏自己退（它才有机会把本地缓存/账号数据写完），
     刚启动不到 180 秒的进程【绝不强杀】—— 宁可这趟不跑，也不再写坏一次账号。"""
     try:
+        if not client_path:
+            return True
         exe = Path(client_path).name
         if not game_proc.running(exe):
             return True
@@ -248,6 +274,11 @@ def _final_display_safety(games):
     """收尾保险：跑完后若某款游戏的屏幕设置又变回"自动化状态"，用用户档案修正。"""
     for game_key in games:
         try:
+            exe = {"genshin": "YuanShen.exe", "starrail": "StarRail.exe",
+                   "zzz": "ZenlessZoneZero.exe"}.get(game_key, "")
+            if exe and game_proc.running(exe):
+                log.warning("[%s] 游戏仍在运行，跳过收尾显示写入", game_key)
+                continue
             cur = display_mode.snapshot(game_key)
             if display_mode.is_automation_state(cur, game_key):
                 prof = display_mode.user_state(game_key)
@@ -287,26 +318,24 @@ def _log_tool_updates():
         pass
 
 
-def main():
+def main(argv=None):
     setup_log()
-    _log_tool_updates()
-    # 记住的账号数据指纹：每次运行开头记一次（= 上一轮结束到现在的状态），
-    # 用来区分"是本机数据被改"还是"服务器不认 token"。见 logs/adl_state.log。
+    args = list(sys.argv[1:] if argv is None else argv)
+    # 纯预览无需锁，也不写注册表、同步计划任务、联网查更新。
+    if "--dry-run" in args or "-n" in args:
+        return _main_inner(args)
     try:
-        import login_helper
-        login_helper.snapshot_adl("run-start")
-    except Exception:
-        pass
-    if not _acquire_single_instance_lock():
-        log.warning("已有 auto_daily 实例在运行，本次退出（防止重复启动游戏）")
-        return 0
+        if not _acquire_single_instance_lock():
+            log.warning("已有 auto_daily 实例在运行，本次退出")
+            return 3
+    except OSError:
+        log.error("无法取得运行锁，已停止，避免重复运行")
+        return 3
     try:
-        return _main_inner()
+        return _main_inner(args)
     finally:
-        try:
-            LOCK_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if _INSTANCE_LOCK is not None:
+            _INSTANCE_LOCK.release()
 
 
 def _sync_task_time(sched: dict) -> None:
@@ -333,7 +362,9 @@ def _uptime_minutes() -> float:
     """开机到现在多少分钟（GetTickCount64，毫秒，不需要额外依赖）。"""
     try:
         import ctypes
-        return ctypes.windll.kernel32.GetTickCount64() / 60000.0
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_ulonglong
+        return tick() / 60000.0
     except Exception:
         return 9999.0
 
@@ -352,43 +383,129 @@ def _boot_guard(sched: dict) -> None:
     if need <= 0 or up >= need:
         log.info("开机已 %.1f 分钟（要求 ≥ %.0f 分钟），直接开始", up, need)
         return
-    wait_s = min((need - up) * 60.0, cap * 60.0)
+    wait_s = max(0, min((need - up) * 60.0, cap * 60.0))
     log.warning("开机只有 %.1f 分钟（要求 ≥ %.0f 分钟）：先等 %.0f 秒，"
                 "避免游戏冷启动太慢、把引擎拖到超时", up, need, wait_s)
-    t0 = time.time()
-    while time.time() - t0 < wait_s:
-        time.sleep(min(15.0, max(1.0, wait_s)))
-        log.info("等待开机稳定中… 已等 %.0f 秒（开机 %.1f 分钟）", time.time() - t0, _uptime_minutes())
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < wait_s:
+        if PAUSE_FILE.exists():
+            log.warning("等待期间收到暂停请求")
+            return
+        time.sleep(min(15.0, max(0, wait_s - (time.monotonic() - t0))))
+        log.info("等待开机稳定中… 已等 %.0f 秒（开机 %.1f 分钟）", time.monotonic() - t0, _uptime_minutes())
     log.info("开机稳定等待结束（开机 %.1f 分钟），开始跑游戏", _uptime_minutes())
 
 
-def _main_inner():
-    cfg = load_config()
+def _take_flag(name):
+    path = LOG_DIR / name
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    path.unlink()
+    return text
+
+
+def _stop_engines():
+    # 游戏只发送正常退出请求，紧急停止也不强杀正在写账号数据的游戏。
+    for exe in ("BetterGI.exe", "March7th Assistant.exe", "March7thAssistant.exe",
+                "OneDragon.exe", "YuanShen.exe", "StarRail.exe", "ZenlessZoneZero.exe"):
+        try:
+            if game_proc.running(exe):
+                ok = game_proc.close(exe, grace_s=8, force_after_s=float("inf"))
+                log.warning("紧急收工：%s %s", exe, "已关闭" if ok else "仍在运行，需要手动关闭")
+        except Exception as exc:
+            log.warning("紧急收工失败：%s：%s", exe, exc)
+
+
+def _write_results(results):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    data = {"finished_at": time.strftime("%Y-%m-%d %H:%M:%S"), "results": results}
+    fd, name = tempfile.mkstemp(dir=LOG_DIR, prefix="last_run-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(name, LOG_DIR / "last_run.json")
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _main_inner(argv=None):
+    parser = argparse.ArgumentParser(description="三游每日自动化；首次登录与风控需要手动处理")
+    parser.add_argument("game", nargs="?", choices=(*GAME_KEYS, "all"))
+    parser.add_argument("--dry-run", "-n", action="store_true", help="只预览计划，不修改任务与游戏设置")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.dry_run:
+        if PAUSE_FILE.exists():
+            log.warning("已暂停：%s 存在；请完成手动登录后自行解除暂停", PAUSE_FILE)
+            return 3
+        try:
+            reason = _automation_block_reason("")
+        except Exception:
+            reason = "无法可靠读取登录保护状态，已停止本轮运行"
+        if reason:
+            log.error("本轮已停止：%s", reason)
+            return 3
+        try:
+            if _take_flag("STOP_ENGINE"):
+                _stop_engines()
+                return 0
+        except OSError as exc:
+            log.error("读取运行指令失败：%s", exc)
+            return 3
+    try:
+        cfg = load_config()
+    except (ValueError, OSError) as exc:
+        log.error("配置无法使用：%s", exc)
+        return 2
     sched = cfg.get("scheduler", {})
-    _sync_task_time(sched)
-    order = sched.get("run_order", ["genshin", "starrail", "zzz"])
-    if len(sys.argv) >= 2 and sys.argv[1] in ("--dry-run", "-n"):
-        dry = True
-        games = order
-    elif len(sys.argv) >= 2:
-        dry = False
-        games = [sys.argv[1]]
-    else:
-        dry = False
-        games = order
-    if not dry and len(sys.argv) < 2:
-        # 只在"计划任务整轮跑"时等开机稳定；手动单跑某款游戏（python auto_daily.py genshin）不等，
-        # 否则用户手动调试还得干站 6 分钟。
-        _boot_guard(sched)
+    games = [args.game] if args.game and args.game != "all" else sched.get("run_order", list(GAME_KEYS))
+    games_cfg = cfg.get("games", {})
+    if not args.dry_run:
+        if not args.game and not sched.get("enabled", True):
+            log.info("定时运行已关闭，本次跳过")
+            return 0
+        if not args.game:
+            try:
+                once = _take_flag("ONCE_GAMES")
+            except OSError as exc:
+                log.error("读取一次性运行指令失败：%s", exc)
+                return 3
+            if once:
+                picked = list(dict.fromkeys(g.strip() for g in once.replace("，", ",").split(",") if g.strip()))
+                if not picked or any(g not in GAME_KEYS for g in picked):
+                    log.error("ONCE_GAMES 包含未知游戏，已停止")
+                    return 2
+                games = picked
+        _sync_task_time(sched)
+        if not args.game:
+            _boot_guard(sched)
+        try:
+            reason = _automation_block_reason("")
+        except Exception:
+            reason = "无法可靠读取登录保护状态，已停止本轮运行"
+        if reason:
+            log.error("等待后检测到暂停/风险：%s", reason)
+            return 3
+        _log_tool_updates()
     results = {}
     for game_key in games:
-        results[game_key] = run_game(game_key, cfg.get("games", {}), dry_run=dry)
-    if not dry:
-        _final_display_safety(games)
+        # 在两款游戏之间重新检查，运行中新增暂停标记会阻止下一款启动。
+        if not args.dry_run and PAUSE_FILE.exists():
+            results[game_key] = "blocked"
+            continue
+        game_cfg = dict(games_cfg.get(game_key, {}))
+        if game_key in games_cfg:
+            game_cfg.setdefault("timeout_minutes", sched.get("timeout_minutes", 90))
+        config = dict(games_cfg)
+        if game_key in games_cfg:
+            config[game_key] = game_cfg
+        results[game_key] = run_game(game_key, config, dry_run=args.dry_run)
+    if not args.dry_run:
+        _write_results(results)
     print("==== 结果 ====")
-    for k, v in results.items():
-        print(f"  {k}: {v}")
-    return 0
+    for key, value in results.items():
+        print(f"  {key}: {value}")
+    return 1 if any(value not in ("ok", "skip", "dry-run") for value in results.values()) else 0
 
 
 if __name__ == "__main__":

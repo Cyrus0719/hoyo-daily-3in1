@@ -15,12 +15,24 @@ import copy
 import io
 import json
 import os
+import tempfile
+import threading
 import time
+from functools import wraps
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 BACKUP_DIR = BASE / "config" / "backup"
 MAX_BACKUPS = 30
+_WRITE_LOCK = threading.RLock()
+
+
+def _serialized_write(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _WRITE_LOCK:
+            return fn(*args, **kwargs)
+    return locked
 
 try:  # ruamel 能保留注释/顺序，改崩铁的 config.yaml 时非常关键
     from ruamel.yaml import YAML as _RuamelYAML
@@ -78,9 +90,9 @@ def _entry(fid, label, path, fmt, game, group="", secret_hints=None, readonly=No
 
 _BUILTIN = [
     _entry("ours", "总控配置", BASE / "config" / "daily_config.yaml", "yaml", "all",
-           group="我们", note="调度时间、各游戏开关、目标列表都在这里"),
+           group="我们", note="调度时间、各游戏开关、目标列表都在这里", create_ok=True),
     _entry("accounts", "账号与密码", BASE / "config" / "accounts.yaml", "yaml", "all",
-           group="我们", note="明文保存，别提交到 GitHub（已在 .gitignore 里）", special="accounts"),
+           group="我们", note="明文保存，别提交到 GitHub（已在 .gitignore 里）", special="accounts", create_ok=True),
     _entry("display", "屏幕与显示", BASE / "config" / "display_user.json", "json", "all",
            group="我们", note="跑完之后恢复成你自己玩的显示设置"),
 
@@ -235,6 +247,11 @@ def load_raw(fid):
     meta = get(fid)
     p = meta["path"]
     if not p.exists():
+        if fid == "ours":
+            example = p.with_name("daily_config.example.yaml")
+            if example.is_file():
+                text = _read_text(example)
+                return meta, _load(meta, text), text
         if meta.get("create_ok"):        # 上游配置还没生成：当成空文件，保存时创建
             return meta, {}, ""
         raise FileNotFoundError(str(p))
@@ -336,9 +353,16 @@ def load_doc(fid):
 
 def _write_atomic(p: Path, text: str):
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="")
-    os.replace(str(tmp), str(p))
+    fd, name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, str(p))
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 def backup(meta) -> str:
@@ -389,8 +413,12 @@ def list_backups(fid=None):
     return out[:200]
 
 
+@_serialized_write
 def restore_backup(fid, name):
     meta = get(fid)
+    safe_id = meta["id"].replace(":", "_").replace("/", "_")
+    if os.path.basename(name) != name or not name.startswith(safe_id + "_"):
+        raise ValueError("这份备份不属于所选配置")
     src = BACKUP_DIR / os.path.basename(name)
     if not src.is_file():
         raise FileNotFoundError("备份不存在: %s" % name)
@@ -536,6 +564,7 @@ def apply_ops(meta, doc, ops, ref=None):
     return applied
 
 
+@_serialized_write
 def save_ops(fid, ops, note=""):
     meta, raw, _text = load_raw(fid)
     ref = raw
@@ -552,11 +581,28 @@ def save_ops(fid, ops, note=""):
     _write_atomic(meta["path"], text)
     _CACHE["files"] = None
     _log_change(meta, applied, note)
-    return {"ok": True, "applied": applied, "backup": bak, "changed": len(applied)}
+    return {"ok": True, "applied": _safe_changes(meta, applied), "backup": bak, "changed": len(applied)}
+
+
+def _redacted(meta, value, path):
+    if any(_secret(meta, part) for part in (path or "").split(".")):
+        return "<REDACTED>"
+    if isinstance(value, dict):
+        return {k: _redacted(meta, v, (path + "." if path else "") + str(k))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redacted(meta, v, path) for v in value]
+    return value
+
+
+def _safe_changes(meta, applied):
+    return [{k: _redacted(meta, v, a.get("path", "")) if k in ("old", "new") else v
+             for k, v in a.items()} for a in applied]
 
 
 def _log_change(meta, applied, note):
     try:
+        applied = _safe_changes(meta, applied)
         line = "%s INFO [config] 修改 %s（%d 项）%s | %s\n" % (
             time.strftime("%Y-%m-%d %H:%M:%S"), meta["label"], len(applied),
             (" - " + note) if note else "",
@@ -574,6 +620,7 @@ def raw_read(fid):
             "size": len(text), "fmt": meta["fmt"]}
 
 
+@_serialized_write
 def raw_write(fid, text):
     meta = get(fid)
     if text is None:

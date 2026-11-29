@@ -1,0 +1,299 @@
+import importlib
+import json
+import tempfile
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from adapters import bettergi, starrail, zzz
+
+
+class BetterGIRegressionTests(unittest.TestCase):
+    def test_target_timeout_is_limited_by_whole_game_budget(self):
+        adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
+        adapter._deadline = 110
+        with patch.object(bettergi.time, "monotonic", return_value=100), \
+                patch.object(bettergi, "make_one_dragon_config", return_value=Path("daily.json")), \
+                patch.object(bettergi, "_launch", return_value=SimpleNamespace(poll=lambda: 0)), \
+                patch.object(bettergi, "_log_has_mark", return_value=True), \
+                patch.object(adapter, "_wait_exit", return_value=True) as wait:
+            adapter._run_one_dragon({"name": "domain"}, 3600, 0)
+            self.assertEqual(wait.call_args.kwargs["timeout_s"], 10)
+
+    def test_expired_budget_never_launches_another_attempt(self):
+        adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
+        adapter._deadline = 99
+        with patch.object(bettergi.time, "monotonic", return_value=100), \
+                patch.object(bettergi, "_launch") as launch:
+            adapter._run_one_dragon({"name": "domain"}, 3600, 0)
+            launch.assert_not_called()
+            self.assertTrue(adapter.failed)
+
+    def test_cli_verb_and_config_are_separate_arguments(self):
+        with patch.object(bettergi, "_is_admin", return_value=True), \
+                patch.object(bettergi.subprocess, "Popen") as popen:
+            bettergi._launch(Path("BetterGI.exe"), "startOneDragon daily", Path("."))
+            self.assertEqual(popen.call_args.args[0], ["BetterGI.exe", "startOneDragon", "daily"])
+
+    def test_truncated_log_is_read_from_beginning(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "today.log"
+            log.write_bytes("账号登录过期".encode("utf-8"))
+            with patch.object(bettergi, "LOG_DIR", Path(td)), \
+                    patch.dict(bettergi._LOG_BASE, {"name": log.name, "size": 1000}):
+                self.assertEqual(bettergi._new_log_text(), "账号登录过期")
+
+
+class StarRailRegressionTests(unittest.TestCase):
+    def test_retry_uses_remaining_whole_game_budget(self):
+        adapter = starrail.StarRailAdapter({}, [])
+        clock = [100.0]
+        budgets = []
+        def wait_once(seconds):
+            budgets.append(seconds)
+            if len(budgets) == 1:
+                clock[0] += 40
+                return False, "early"
+            return True, "done"
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(starrail.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(starrail.time, "sleep", side_effect=sleep), \
+                patch.object(adapter, "_wait_once", side_effect=wait_once), \
+                patch.object(adapter, "_kill_engine"), \
+                patch.object(adapter, "_spawn"), \
+                patch.object(starrail.game_proc, "close", return_value=True), \
+                patch.object(starrail.game_proc, "wait_gone", return_value=True), \
+                patch.object(starrail, "_log_baseline", return_value={}):
+            self.assertTrue(adapter.wait(90))
+            self.assertEqual(budgets, [90, 30])
+
+    def test_log_baseline_is_a_byte_offset(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "today.log"
+            old = "昨天的中文日志\n" * 8
+            log.write_bytes((old + "账号登录过期\n").encode("utf-8"))
+            with patch.object(starrail, "_log_files", return_value=[log]):
+                self.assertEqual(starrail._log_text_after(
+                    {"name": log.name, "size": len(old.encode("utf-8"))}), "账号登录过期\n")
+
+    def check_exit(self, text, rc=0, elapsed=300):
+        adapter = starrail.StarRailAdapter({}, [])
+        adapter.proc = SimpleNamespace(poll=lambda: rc)
+        with patch.object(starrail, "_log_text_after", return_value=text), \
+                patch.object(starrail, "_scan_today_log"):
+            return adapter._after_exit(time.time() - elapsed)
+
+    def test_long_clean_exit_without_completion_is_failure(self):
+        self.assertFalse(self.check_exit("正在启动\n")[0])
+
+    def test_individual_progress_is_not_completion(self):
+        self.assertFalse(self.check_exit("开拓力: 200/300\n登录游戏: 已完成\n副本任务完成\n")[0])
+
+    def test_abnormal_exit_cannot_be_overridden_by_completion(self):
+        self.assertFalse(self.check_exit("---------- 完成 ----------\n", rc=1)[0])
+
+    def test_real_terminal_banner_is_completion(self):
+        self.assertTrue(self.check_exit("---------- 完成 ----------\n")[0])
+
+    def test_preserve_resource_and_first_run_preferences(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("use_fuel: false\necho_of_war_enable: false\nauto_update: false\n", encoding="utf-8")
+            with patch.object(starrail, "CONFIG_FILE", cfg):
+                starrail.write_config({}, [], "StarRail.exe")
+            data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+            self.assertFalse(data["use_fuel"])
+            self.assertFalse(data["echo_of_war_enable"])
+            self.assertFalse(data["auto_update"])
+
+    def test_malformed_config_is_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("original: [broken", encoding="utf-8")
+            with patch.object(starrail, "CONFIG_FILE", cfg):
+                with self.assertRaises(ValueError):
+                    starrail.write_config({}, [], "StarRail.exe")
+            self.assertEqual(cfg.read_text(encoding="utf-8"), "original: [broken")
+
+    def test_tasklist_csv_with_spaced_image_name(self):
+        response = SimpleNamespace(stdout='"March7th Assistant.exe","1234","Console","1","123 K"\n', returncode=0)
+        with patch.object(starrail, "_run_hidden", return_value=response):
+            self.assertEqual(starrail._pids("March7th Assistant.exe"), [1234])
+
+
+class ZZZRegressionTests(unittest.TestCase):
+    def test_legacy_embedded_python_runtime_is_found(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            embedded = root / ".env" / "python" / "python.exe"
+            embedded.parent.mkdir(parents=True)
+            embedded.write_bytes(b"fake")
+            with patch.object(zzz, "ONE_DRAGON_DIR", root), \
+                    patch.object(zzz, "PY", root / ".venv" / "Scripts" / "python.exe"):
+                self.assertEqual(zzz._runtime_python(), embedded)
+
+    def test_retry_uses_remaining_whole_game_budget(self):
+        adapter = zzz.ZZZAdapter({}, [])
+        adapter.proc = SimpleNamespace(poll=lambda: 0)
+        adapter._t0 = time.time()
+        clock = [100.0]
+        budgets = []
+        def wait_once(seconds):
+            budgets.append(seconds)
+            if len(budgets) == 1:
+                clock[0] += 40
+            return True
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(zzz.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(zzz.time, "sleep", side_effect=sleep), \
+                patch.object(adapter, "_wait_once", side_effect=wait_once), \
+                patch.object(adapter, "_spawn"), \
+                patch.object(zzz, "_finish_check", side_effect=[False, True]), \
+                patch.object(zzz, "_cli_text_after", return_value=""), \
+                patch.object(zzz, "_tail_od_log", return_value=""), \
+                patch.object(zzz, "swap_display_profile"), \
+                patch.object(zzz.game_proc, "close", return_value=True), \
+                patch.object(zzz.game_proc, "wait_gone", return_value=True):
+            self.assertTrue(adapter.wait(90))
+            self.assertEqual(budgets, [90, 35])
+
+    def test_runner_executes_fake_upstream_without_exposing_saved_password(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            account_dir = root / "src" / "one_dragon" / "base" / "config"
+            account_dir.mkdir(parents=True)
+            (account_dir / "game_account_config.py").write_text(
+                "class GameAccountConfig:\n"
+                "    password = property(lambda self: 'fake-saved-secret')\n"
+                "    has_login_info = property(lambda self: True)\n", encoding="utf-8")
+            (account_dir / "one_dragon_config.py").write_text(
+                "class OneDragonConfig:\n"
+                "    current_instance_force_login = property(lambda self: True)\n"
+                "    current_instance_should_force_login = property(lambda self: True)\n", encoding="utf-8")
+            launcher = root / "src" / "zzz_od" / "application" / "zzz_application_launcher.py"
+            launcher.parent.mkdir(parents=True)
+            entry = root / "src" / "zzz_od" / "operation" / "enter_game" / "enter_game.py"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("class EnterGame:\n    def check_login_related(self, screen):\n        return None\n", encoding="utf-8")
+            launcher.write_text(
+                "from one_dragon.base.config.game_account_config import GameAccountConfig\n"
+                "from one_dragon.base.config.one_dragon_config import OneDragonConfig\n"
+                "assert GameAccountConfig().password == ''\n"
+                "assert not GameAccountConfig().has_login_info\n"
+                "assert not OneDragonConfig().current_instance_force_login\n"
+                "print('SESSION_ONLY_VERIFIED')\n", encoding="utf-8")
+            original = (account_dir / "game_account_config.py").read_bytes()
+            result = subprocess.run([sys.executable, str(zzz.SAFE_RUNNER), str(root), "-i", "1"],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"SESSION_ONLY_VERIFIED", result.stdout)
+            self.assertEqual((account_dir / "game_account_config.py").read_bytes(), original)
+
+    def test_password_prompt_is_detected_without_clicking_or_switching(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        calls = []
+        class Enter:
+            def check_login_related(self, screen):
+                calls.append("original")
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=area == "国服-账号密码-新")
+            def round_fail(self, reason):
+                return reason
+        guard_login_navigation(Enter)
+        self.assertIn("需要手动登录", Enter().check_login_related(None))
+        self.assertEqual(calls, [])
+
+    def test_remembered_session_keeps_normal_enter_path(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        class Enter:
+            def check_login_related(self, screen):
+                return "reuse-session"
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=True)
+        guard_login_navigation(Enter)
+        self.assertEqual(Enter().check_login_related(None), "reuse-session")
+
+    def test_password_is_hidden_only_in_child_configuration_view(self):
+        from adapters.onedragon_safe_runner import disable_native_password_login
+
+        class Accounts:
+            saved_password = "saved-secret"
+            password = property(lambda self: self.saved_password)
+            has_login_info = property(lambda self: True)
+
+        class Instances:
+            current_instance_force_login = property(lambda self: True)
+            current_instance_should_force_login = property(lambda self: True)
+
+        disable_native_password_login(Accounts, Instances)
+        self.assertEqual(Accounts().password, "")
+        self.assertEqual(Accounts().saved_password, "saved-secret")
+        self.assertFalse(Accounts().has_login_info)
+        self.assertFalse(Instances().current_instance_force_login)
+        self.assertFalse(Instances().current_instance_should_force_login)
+
+    def test_changed_upstream_password_api_stops_safely(self):
+        from adapters.onedragon_safe_runner import disable_native_password_login
+        with self.assertRaises(RuntimeError):
+            disable_native_password_login(type("Accounts", (), {}), type("Instances", (), {}))
+
+    def test_only_known_display_file_is_eligible(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("GENERAL_DATA.bin", "USD_account.bin", "AUTH_CACHE.bin", "other.bin"):
+                p = Path(td) / name
+                p.write_bytes(b"x")
+                self.assertEqual(zzz._is_display_file(p), name == "GENERAL_DATA.bin", name)
+
+    def test_display_stash_is_restored_without_fullscreen_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = root / zzz.LS_SUBPATH
+            storage.mkdir(parents=True)
+            original = storage / "GENERAL_DATA.bin"
+            original.write_bytes(b"my-original-display-settings")
+            cfg = {"client_path": str(root / "ZenlessZoneZero.exe")}
+            with patch.object(zzz, "PROFILE_DIR", root / "profiles"), \
+                    patch.object(zzz.game_proc, "running", return_value=False):
+                self.assertTrue(zzz.stash_game_settings(cfg))
+                original.write_bytes(b"automation-settings")
+                zzz.ZZZAdapter(cfg, []).after_kill()
+                self.assertEqual(original.read_bytes(), b"my-original-display-settings")
+
+    def test_login_failure_is_never_retried(self):
+        adapter = zzz.ZZZAdapter({}, [])
+        adapter.proc = SimpleNamespace(poll=lambda: 0)
+        adapter._t0 = time.time()
+        with patch.object(adapter, "_wait_once", return_value=True), \
+                patch.object(zzz, "_finish_check", return_value=False), \
+                patch.object(zzz, "_cli_text_after", return_value="未配置账号密码"), \
+                patch.object(adapter, "_spawn"), \
+                patch.object(zzz, "swap_display_profile"), \
+                patch.object(zzz.time, "sleep"), \
+                patch.object(zzz.game_proc, "close") as close:
+            self.assertFalse(adapter.wait(60))
+            close.assert_not_called()
+
+    def test_live_game_blocks_display_swap(self):
+        with patch.object(zzz.game_proc, "running", return_value=True), \
+                patch.object(zzz.shutil, "copy2") as copy:
+            self.assertFalse(zzz.swap_display_profile({}, "windowed"))
+            copy.assert_not_called()
+
+    def test_bare_completion_word_is_not_full_workflow_success(self):
+        with patch.object(zzz, "_cli_text_after", return_value="尚未全部结束"):
+            self.assertFalse(zzz._finish_check(0))
+
+    def test_terminal_operation_success_is_accepted(self):
+        with patch.object(zzz, "_cli_text_after", return_value="执行成功 返回状态 全部结束"):
+            self.assertTrue(zzz._finish_check(0))
+
+
+if __name__ == "__main__":
+    unittest.main()

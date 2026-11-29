@@ -91,7 +91,7 @@ GROUPS = [
             _p("BetterGI 日志目录", BG / "log",
                "每跑一次一个 better-genshin-impactYYYYMMDD.log，失败特征全在里面"),
             _p("游戏自己的日志（掉登录时最有用）", _game_log_dir("原神") / "output_log.txt",
-               "出现 failed to parse account list 说明本地登录缓存坏了，需要你手动登一次"),
+               "failed to parse account list 表示游戏解析登录记录失败；不能单凭长度判断，更不要恢复旧 token"),
         ],
         "links": [
             _l("BetterGI 文档", "https://bettergi.com/docs/"),
@@ -194,7 +194,7 @@ TROUBLES = [
     },
     {
         "title": "要重新登录 / 掉登录",
-        "why": "游戏自己的登录态过期或本地登录缓存损坏；上游工具都不保存账号密码，只能靠我们兜底自动登录。",
+        "why": "可能是游戏登录态失效、记录解析失败或账号验证要求。不能单凭登录记录长度确定原因。密码辅助默认关闭；遇到风险提示后停止自动提交，先用官方客户端手动处理。",
         "items": [
             _p("登录失败截图", BASE / "logs" / "login", "看看是卡在验证码、滑块，还是根本没弹出登录框"),
             _p("原神游戏日志", _game_log_dir("原神") / "output_log.txt", "搜 failed to parse account list"),

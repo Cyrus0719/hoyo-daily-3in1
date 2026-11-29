@@ -5,6 +5,9 @@
 #   2) 启动 "March7th Assistant.exe main -e"（完整运行，成功后退出程序）
 #   3) 轮询进程退出判定完成
 import ctypes
+import csv
+import io
+import math
 import os
 import re
 import subprocess
@@ -101,11 +104,14 @@ def _log_text_after(base: dict) -> str:
         return ""
     f = files[0]
     try:
-        text = f.read_text(encoding="utf-8", errors="ignore")
+        with f.open("rb") as fp:
+            if base and base.get("name") == f.name:
+                offset = max(0, int(base.get("size") or 0))
+                # Truncation/rotation starts a new stream, even with the same filename.
+                fp.seek(offset if offset <= f.stat().st_size else 0)
+            text = fp.read().decode("utf-8", errors="replace")
     except Exception:
         return ""
-    if base and base.get("name") == f.name:
-        return text[int(base.get("size") or 0):]
     return text
 
 
@@ -130,25 +136,21 @@ M7A_CONSOLE = BASE / "logs" / "m7a_console.log"
 #   普通一行，不是"干完了"。当天 07:12 它连撞 3 次「账号登录过期」、终止游戏 3 次、
 #   然后崩溃退出（退出码 1），_after_exit() 却因为看到「游戏终止」就当有完成痕迹 →
 #   139 秒的彻底失败被记成 ok=True。从此完成痕迹只认真的干完活儿的那几个词。
-M7A_DONE_MARKS = ("开拓力", "任务完成", "已完成", "全部完成")
+M7A_DONE_PATTERN = re.compile(r"^\s*-{3,}\s*完成\s*-{3,}\s*$", re.MULTILINE)
 EARLY_EXIT_S = 240          # 小于这个时长就退出，正常一轮不可能干完
 
 
 def _pids(name: str):
     """按镜像名取 PID。返回 [] = 确认没在跑；返回 None = tasklist 自己失败了（别当"已退出"）。"""
     try:
-        r = _run_hidden(["tasklist", "/NH", "/FI", "IMAGENAME eq " + name],
+        r = _run_hidden(["tasklist", "/NH", "/FO", "CSV", "/FI", "IMAGENAME eq " + name],
                         text=True, errors="replace")
     except Exception:
         return None
     out = r.stdout or ""
     pids = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line.lower().startswith(name.lower()):
-            continue
-        parts = line.split()
-        if len(parts) >= 2 and parts[1].isdigit():
+    for parts in csv.reader(io.StringIO(out)):
+        if len(parts) >= 2 and parts[0].strip().lower() == name.lower() and parts[1].isdigit():
             pids.append(int(parts[1]))
     if pids:
         return pids
@@ -195,8 +197,10 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
         try:
             data = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
             data = {k: v for k, v in data.items() if k is not None}
-        except Exception:
-            data = {}
+        except Exception as e:
+            raise ValueError("三月七配置无法解析，已保留原文件，请在配置中心修复") from e
+        if not isinstance(data, dict):
+            raise ValueError("三月七配置必须为映射，已保留原文件")
 
     # 游戏路径（用户 F 盘桌面客户端）
     data["game_path"] = game_path
@@ -219,8 +223,9 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
         data["instance_type"] = plan[0][0]
         names = data.setdefault("instance_names", {})
         names[plan[0][0]] = plan[0][1]
-    data["use_fuel"] = True          # 用燃料清体力（用户要求"清燃料"）
-    data["echo_of_war_enable"] = True
+    # Consumable resources and weekly fights remain the user's choice.
+    data.setdefault("use_fuel", False)
+    data.setdefault("echo_of_war_enable", False)
 
     # 每日实训 + 奖励
     data["daily_enable"] = True
@@ -237,8 +242,7 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
     # 防回写崩溃：scheduled_time 必须为字符串（"4:00"），否则 timepickersettingcard 启动即崩
     if not isinstance(data.get("scheduled_time"), str):
         data["scheduled_time"] = "4:00"
-    # 首次运行检查：CLI 要求先打开 GUI 同意免责声明（写入 auto_update）；由我们代为写入
-    data["auto_update"] = True
+    # First-run consent belongs to the upstream GUI; do not impersonate it here.
     data["check_update"] = False
     data["pause_after_success"] = False
 
@@ -283,6 +287,7 @@ class StarRailAdapter:
         self._login_stop = None   # 登录兜底线程的停止信号（见 start()）
         self._base = {"name": "", "size": 0}
         self._last_fatal = ""     # 最近一次命中的致命错误原文（wait() 用它决定要不要救登录）
+        self._deadline = None
 
     def _is_admin(self) -> bool:
         try:
@@ -291,6 +296,7 @@ class StarRailAdapter:
             return False
 
     def start(self):
+        self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
         if not EXE.exists():
             raise FileNotFoundError(f"未找到三月七主程序: {EXE}（请先下载 March7thAssistant_full.zip 并解压）")
         write_config(self.cfg, self.targets, self.cfg.get("client_path", ""))
@@ -346,7 +352,9 @@ class StarRailAdapter:
             log.info("[March7th] 管理员上下文中直接启动（无 UAC）")
         else:
             self.proc = None
-            ctypes.windll.shell32.ShellExecuteW(None, "runas", str(EXE), "main", str(M7A_DIR), 1)
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", str(EXE), "main", str(M7A_DIR), 1)
+            if rc <= 32:
+                raise OSError("三月七提权启动失败（可能已取消 UAC），错误码 %s" % rc)
             log.info("[March7th] 非提权上下文 runas 启动（UAC 一次）")
 
     def _running(self) -> bool:
@@ -361,8 +369,13 @@ class StarRailAdapter:
         当天日志只有两行、没有任何"停止/完成"横幅；旧判定只看「日志里没有未完成特征」，
         于是记成 ok=True，游戏随即被我们关掉 —— 用户看到的就是"崩铁闪了一下就没了"。
         现在：早期退出 / 异常退出都判失败，并且自动重跑一趟。"""
+        deadline = time.monotonic() + timeout_s
+        self._deadline = min(self._deadline, deadline) if self._deadline is not None else deadline
         for attempt in (0, 1):
-            ok, code = self._wait_once(timeout_s)
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            ok, code = self._wait_once(max(1, math.ceil(remaining)))
             if ok:
                 return True
             if attempt >= 1 or code not in ("early", "fatal"):
@@ -377,11 +390,17 @@ class StarRailAdapter:
             try:
                 # 只杀引擎：stop() 会连登录兜底和窗口兜底线程一起停掉，重跑就没人看窗口了
                 self._kill_engine()
-                game_proc.close("StarRail.exe", grace_s=45, force_after_s=180)
-                game_proc.wait_gone("StarRail.exe", 90)
+                if not game_proc.close("StarRail.exe", grace_s=45, force_after_s=180):
+                    log.error("[March7th] 游戏仍在运行，停止重试")
+                    return False
+                if not game_proc.wait_gone("StarRail.exe", 90):
+                    return False
             except Exception as e:   # noqa: BLE001
                 log.warning("[March7th] 重跑前关游戏出问题: %s", e)
-            time.sleep(20)
+            time.sleep(min(20, max(0, self._deadline - time.monotonic())))
+            if time.monotonic() >= self._deadline:
+                log.error("[March7th] 总运行时限已用完，不再启动重试")
+                return False
             self._base = _log_baseline()
             try:
                 self._spawn()
@@ -391,49 +410,9 @@ class StarRailAdapter:
         return False
 
     def _repair_login(self) -> bool:
-        """账号登录过期后【先把账号登回去】，再让三月七重跑。
-
-        2026-11-26 现场：07:12:07 游戏启动 6 秒后把「记住的账号」清成 24 字节空值 →
-        三月七连撞 3 次「账号登录过期」、每次都 terminate + 重启游戏 → 07:12:53 放弃 →
-        pause_on_error 要 input() 但没控制台 → EOFError → 进程崩溃退出（用户看到"闪退"）。
-        光重跑一遍还会一模一样。所以这条路必须先救登录：
-          ① 把游戏关干净（game_proc 有 60 秒最小年龄守卫，不会写坏登录数据）；
-          ② rescue_login：拉起游戏 → 账号密码登录 → 核对注册表里的记录真的回来了 → 关掉；
-          ③ 重建登录兜底线程和窗口兜底（原来那两条是绑在上一趟上的）。
-        """
-        if login_helper is None:
-            log.error("[March7th] 没有 login_helper，无法自动登录，需要你手动打开崩铁登录一次")
-            return False
-        path = self.cfg.get("client_path", "")
-        exe = Path(path).name if path else "StarRail.exe"
-        try:
-            game_proc.close(exe, grace_s=45, force_after_s=180)
-            game_proc.wait_gone(exe, 90)
-        except Exception as e:   # noqa: BLE001
-            log.warning("[March7th] 救登录前关游戏出问题: %s", e)
-        log.warning("[March7th] 账号登录过期 —— 先用账号密码自己登录一次，成功后再重跑")
-        try:
-            ok, msg = login_helper.rescue_login(
-                "starrail", exe,
-                launch_cmd=[path] if path else None,
-                cwd=Path(path).parent if path else None)
-        except Exception as e:   # noqa: BLE001
-            log.error("[March7th] 登录抢救抛异常: %s", e)
-            return False
-        if not ok:
-            log.error("[March7th] 登录抢救失败：%s —— %s", msg, M7A_FATAL_HINT)
-            return False
-        log.warning("[March7th] 登录抢救成功：%s", msg)
-        # 兜底线程是绑在上一趟上的，重跑前重建（stop() 会把它们 set 掉，不能直接复用）
-        try:
-            self._login_stop = threading.Event()
-            if self.cfg.get("auto_login", True):
-                login_helper.watch(exe, "starrail", stop_event=self._login_stop,
-                                   timeout_s=3600, interval_s=3)
-            self._guard = win_guard.watch_async("starrail")
-        except Exception as e:   # noqa: BLE001
-            log.warning("[March7th] 重建兜底线程失败（不影响重跑）: %s", e)
-        return True
+        """A session failure requires manual login; do not restart to submit passwords."""
+        log.error("[March7th] 账号登录过期，已停止本次自动化。请手动登录一次崩铁，确认账号正常后再运行")
+        return False
 
     def _wait_once(self, timeout_s: int):
         """盯一趟。返回 (ok, code)，code ∈ done / fatal / stall / early / timeout。"""
@@ -466,7 +445,7 @@ class StarRailAdapter:
                 if "登录过期" in hit:
                     log.error("[March7th] %s", M7A_FATAL_HINT)
                 _scan_today_log()
-                self.stop()
+                self._kill_engine()
                 return False, "fatal"
             size = _log_size()
             if size != last_size:
@@ -492,7 +471,7 @@ class StarRailAdapter:
             except Exception:   # noqa: BLE001
                 rc = None
         text = _log_text_after(self._base)
-        has_done = any(m in text for m in M7A_DONE_MARKS)
+        has_done = bool(M7A_DONE_PATTERN.search(text))
         log.info("[March7th] 引擎进程已退出（退出码 %s，本趟 %.0f 秒，日志 %d 字）",
                  rc, elapsed, len(text))
         _scan_today_log()   # 进程退出 ≠ 干完了：把"没干完"的痕迹写进 daily.log
@@ -510,10 +489,13 @@ class StarRailAdapter:
             log.error("[March7th] 引擎只跑了 %.0f 秒就退出，日志里没有任何完成痕迹 —— 判失败"
                       "（完整控制台输出见 logs/%s）", elapsed, M7A_CONSOLE.name)
             return False, "early"
-        if rc not in (None, 0) and not has_done:
-            log.error("[March7th] 引擎异常退出（退出码 %s）且没有完成痕迹 —— 判失败"
+        if rc not in (None, 0):
+            log.error("[March7th] 引擎异常退出（退出码 %s）—— 判失败"
                       "（完整控制台输出见 logs/%s）", rc, M7A_CONSOLE.name)
             return False, "early"
+        if not has_done:
+            log.error("[March7th] 缺少完整流程的完成横幅，本次判失败（单项完成或开拓力读数不能作为完成证明）")
+            return False, "incomplete"
         return True, "done"
 
     def stop(self):

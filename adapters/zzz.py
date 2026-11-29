@@ -13,6 +13,8 @@ import shutil
 import time
 import subprocess
 import logging
+import math
+import re
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # 能 import 到项目根的模块
@@ -31,10 +33,19 @@ BASE = Path(__file__).resolve().parent.parent          # 项目根目录
 # 默认 <项目根>/OneDragon-ref；可用环境变量 HOYO_ONEDRAGON_DIR 覆盖
 ONE_DRAGON_DIR = Path(os.environ.get("HOYO_ONEDRAGON_DIR") or (BASE / "OneDragon-ref"))
 LAUNCHER = ONE_DRAGON_DIR / "src" / "zzz_od" / "application" / "zzz_application_launcher.py"
+SAFE_RUNNER = Path(__file__).with_name("onedragon_safe_runner.py")
 PY = ONE_DRAGON_DIR / ".venv" / "Scripts" / "python.exe"
 OD_LOG = ONE_DRAGON_DIR / ".log" / "log.txt"
 CLI_LOG = BASE / "logs" / "zzz_cli.log"
 INSTANCE = "1"
+
+
+def _runtime_python():
+    """Accept current upstream venvs and older self-contained runtime bundles."""
+    candidates = (PY, ONE_DRAGON_DIR / ".venv" / "Scripts" / "python.exe",
+                  ONE_DRAGON_DIR / ".env" / "venv" / "Scripts" / "python.exe",
+                  ONE_DRAGON_DIR / ".env" / "python" / "python.exe")
+    return next((p for p in candidates if p.is_file()), PY)
 
 # 2026-11-13：绝区零的成败不能只看退出码 —— 今天 OneDragon 内部因为
 #   「未获取到游戏截图 / 游戏窗口未找到」整条龙都没跑，退出码却是 0，
@@ -69,8 +80,13 @@ def _cli_text_after(base: int) -> str:
     """读本次运行新增的 OneDragon 日志（文件是 GBK）。"""
     try:
         with open(CLI_LOG, "rb") as fp:
-            fp.seek(base if base >= 0 else 0)
-            return fp.read().decode("gbk", errors="replace")
+            size = CLI_LOG.stat().st_size
+            fp.seek(base if 0 <= base <= size else 0)
+            data = fp.read()
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                return data.decode("gbk", errors="replace")
     except Exception:
         return ""
 
@@ -96,7 +112,7 @@ def _finish_check(base: int) -> bool:
         if flicker:
             log.error("[zzz] 期间的抖动: %s", flicker)
         return False
-    if ZZZ_OK_MARK not in text:
+    if not re.search(r"执行成功\s+返回状态\s+全部结束", text):
         log.error("[zzz] OneDragon 退出码是 0，但日志里没有「%s」—— 判定没跑完", ZZZ_OK_MARK)
         if flicker:
             log.error("[zzz] 期间的抖动: %s", flicker)
@@ -142,8 +158,8 @@ def _ensure_background_mode():
             try:
                 data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
                 data = {k: v for k, v in data.items() if v is not None}
-            except Exception:
-                data = {}
+            except Exception as e:
+                raise ValueError("OneDragon game.yml 无法解析，已保留原文件") from e
         # 【关键】保持【前台模式】：该机型上后台模式(PostMessage)会被游戏保护层拒绝，
         # 前台模式(pyautogui)才是用户昨天验证可用的方式。绝不改成 True。
         data["background_mode"] = False
@@ -152,7 +168,7 @@ def _ensure_background_mode():
         p.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
         log.info("[zzz] 前台模式已确保 (config/01/game.yml background_mode=false)")
     except Exception as e:
-        log.warning("[zzz] game.yml 写入失败: %s", e)
+        raise RuntimeError("OneDragon game.yml 无法安全更新，已停止运行") from e
 
 
 # ---- 游戏"自己的"显示设置档切换 ----------------------------------------------
@@ -173,9 +189,7 @@ _NEVER_COPY_PREFIX = ("USD_",)
 
 def _is_display_file(p: Path) -> bool:
     """只认显示设置文件；账号/UID 相关（USD_*）永远不参与挪移和回写。"""
-    if not p.is_file() or p.suffix != ".bin":
-        return False
-    return not any(p.name.upper().startswith(k) for k in _NEVER_COPY_PREFIX)
+    return p.is_file() and p.name.upper() == "GENERAL_DATA.BIN"
 
 
 def _game_localstorage(cfg: dict):
@@ -191,12 +205,18 @@ def stash_game_settings(cfg: dict) -> bool:
 
     游戏没有自己的设置时，会回退用注册表里的设置（=我们写的 1920x1080 窗口），
     这样就能在没有"窗口档"快照的情况下让它跑窗口模式；跑完 after_kill 会把用户的档写回去。"""
+    if game_proc.running("ZenlessZoneZero.exe"):
+        log.error("[zzz] 游戏仍在运行，拒绝挪动显示设置")
+        return False
     dst = _game_localstorage(cfg)
     if dst is None:
         log.warning("[zzz] 找不到游戏 LocalStorage，跳过设置挪移")
         return False
     stash = PROFILE_DIR / "_stash"
     stash.mkdir(parents=True, exist_ok=True)
+    if any(_is_display_file(f) for f in stash.iterdir()):
+        log.error("[zzz] 上次的显示备份尚未恢复，保留备份并停止换档: %s", stash)
+        return False
     n = 0
     for f in sorted(dst.iterdir()):
         if _is_display_file(f):
@@ -206,8 +226,28 @@ def stash_game_settings(cfg: dict) -> bool:
     return True
 
 
+def restore_stashed_settings(cfg: dict) -> bool:
+    if game_proc.running("ZenlessZoneZero.exe"):
+        return False
+    dst = _game_localstorage(cfg)
+    stash = PROFILE_DIR / "_stash"
+    if dst is None or not stash.is_dir():
+        return False
+    files = [p for p in stash.iterdir() if _is_display_file(p)]
+    if not files:
+        return False
+    for source in files:
+        shutil.copy2(source, dst / source.name)
+        source.unlink()
+    log.info("[zzz] 已恢复本次运行前的显示设置")
+    return True
+
+
 def swap_display_profile(cfg: dict, name: str) -> bool:
     """把游戏自己的显示设置换成 name 档（windowed / fullscreen）。必须在游戏关闭时执行。"""
+    if game_proc.running("ZenlessZoneZero.exe"):
+        log.error("[zzz] 游戏仍在运行，拒绝回写显示档")
+        return False
     src = PROFILE_DIR / name
     if not src.is_dir():
         log.warning("[zzz] 没有 \"%s\" 显示档（%s），跳过切换", name, src)
@@ -234,7 +274,7 @@ def swap_display_profile(cfg: dict, name: str) -> bool:
         except Exception as e:
             log.warning("[zzz] 注册表档写入失败: %s", e)
     log.info("[zzz] 已切换为 \"%s\" 显示档（%d 个文件）", name, n)
-    return True
+    return n > 0
 
 
 def _tail_od_log(max_bytes: int = 20000) -> str:
@@ -278,36 +318,42 @@ class ZZZAdapter:
         self._cli_log = subprocess.DEVNULL
         self._t0 = 0.0
         self._log_base = 0
+        self._deadline = None
 
     def start(self):
+        global PY
+        PY = _runtime_python()
+        self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
         if not LAUNCHER.exists() or not PY.exists():
             raise FileNotFoundError("OneDragon 未就绪: %s" % ONE_DRAGON_DIR)
+        if login_helper is not None:
+            reason = login_helper.automation_block_reason("zzz")
+            if reason:
+                raise RuntimeError(reason)
         _kill_gui_if_running()
         _ensure_background_mode()
         # 2026-11-14：不再无条件 /F 硬杀（绝区零的 USD_*.bin 就是账号本地存储，
         # 硬杀/快开快关有写坏的风险）。game_proc 只在进程存活 >= 180 秒时才允许强杀。
         if not game_proc.close("ZenlessZoneZero.exe", grace_s=30, force_after_s=180):
-            log.warning("[zzz] 游戏进程还在运行且刚启动（拒绝强杀）；OneDragon 会接管它")
+            raise RuntimeError("绝区零尚未退出，已停止运行以保留当前会话和设置")
         # 让游戏这次跑窗口模式：优先换成"窗口档"；没有窗口档就把它的设置挪走（回退用注册表）
-        if not swap_display_profile(self.cfg, "windowed"):
-            stash_game_settings(self.cfg)
+        if _game_localstorage(self.cfg) is not None:
+            if not stash_game_settings(self.cfg):
+                raise RuntimeError("绝区零显示设置无法安全备份，请先恢复上次的显示备份")
+            swap_display_profile(self.cfg, "windowed")
         env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
         # 可选：HOYO_PROXY / 配置里的 proxy 才注入代理（默认不设）
         proxy = (os.environ.get("HOYO_PROXY") or self.cfg.get("proxy") or "").strip()
         if proxy:
             env["HTTP_PROXY"] = proxy
             env["HTTPS_PROXY"] = proxy
-        args = [str(PY), str(LAUNCHER), "-c", "-i", INSTANCE]
+        args = [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR), "-c", "-i", INSTANCE]
         # 【登录兜底】绝区零不用我们自己点：OneDragon 原生支持「国服-账号密码登录」
         #   （enter_game.py 的 check_login_related/input_account_password）。只要把账号密码
         #   写进它的 config/01/game_account.yml，掉登录时它会自己选账号密码登录（不是验证码）。
-        if login_helper is not None and self.cfg.get("auto_login", True):
-            try:
-                if not login_helper.ensure_zzz_account(ONE_DRAGON_DIR, INSTANCE):
-                    log.warning("[zzz] 没拿到绝区零账号密码（config/accounts.yaml）——"
-                                "掉登录时 OneDragon 只会报「未配置账号密码」")
-            except Exception as e:   # noqa: BLE001
-                log.warning("[zzz] 写 OneDragon 账号配置失败: %s", e)
+        # The child runner hides existing native passwords as well; merely not
+        # copying a new password would still permit the upstream login loop.
         log.info("[zzz] 启动 OneDragon CLI(提权上下文，无 UAC): %s", " ".join(args))
         try:
             log_dir = BASE / "logs"
@@ -315,6 +361,8 @@ class ZZZAdapter:
             self._cli_log = open(log_dir / "zzz_cli.log", "ab", buffering=0)
         except Exception:
             self._cli_log = subprocess.DEVNULL
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError("绝区零启动准备超过本款游戏的总时限")
         self._spawn(env, args)
         # 窗口兜底：整场盯着游戏窗口。实测绝区零会"先窗口化、进游戏后自己切回全屏"，
         # 所以必须一直盯（修一次就收工会漏掉后面这次切换，引擎就全线识别失败）。
@@ -353,12 +401,28 @@ class ZZZAdapter:
           · 启动阶段失败（窗口还没建好就去截图）是瞬时故障，重来一趟通常就好了。"""
         if self.proc is None:
             return False
-        ok = self._wait_once(timeout_s)
+        deadline = time.monotonic() + timeout_s
+        self._deadline = min(self._deadline, deadline) if self._deadline is not None else deadline
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ok = self._wait_once(max(1, math.ceil(remaining)))
         if ok:
             ok = _finish_check(self._log_base)
         if ok:
             return True
+        # A short configured timeout can leave the first child alive. Never
+        # launch another engine against the same game while it is still active.
+        if self.proc.poll() is None:
+            log.error("[zzz] 引擎仍在运行，停止重试并交给清理流程结束")
+            return False
         elapsed = time.time() - self._t0
+        text = _cli_text_after(self._log_base)
+        if any(p in text for p in ("未配置账号密码", "账号登录过期", "需要手动登录",
+                                    "国服-输入账号密码", "国际服-输入账号密码",
+                                    "密码错误", "账号存在风险", "验证码", "风控")):
+            log.error("[zzz] 登录需要人工处理，停止本次运行，不重启重试")
+            return False
         if elapsed >= 180:
             return False
         tail = _tail_od_log(4000).strip()
@@ -370,25 +434,38 @@ class ZZZAdapter:
             log.error("[zzz] 游戏进程没退干净 → 放弃重试（不再连环快开快关游戏）")
             return False
         game_proc.wait_gone("ZenlessZoneZero.exe", 30)
-        time.sleep(10)   # 让游戏把本地数据写完再开第二趟（2026-11-14 起不再秒开秒关）
+        time.sleep(min(10, max(0, self._deadline - time.monotonic())))
         swap_display_profile(self.cfg, "windowed")
-        time.sleep(5)
+        time.sleep(min(5, max(0, self._deadline - time.monotonic())))
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            log.error("[zzz] 总运行时限已用完，不再启动重试")
+            return False
         env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
         proxy = (os.environ.get("HOYO_PROXY") or self.cfg.get("proxy") or "").strip()
         if proxy:
             env["HTTP_PROXY"] = proxy
             env["HTTPS_PROXY"] = proxy
-        self._spawn(env, [str(PY), str(LAUNCHER), "-c", "-i", INSTANCE])
-        if not self._wait_once(timeout_s):
+        self._spawn(env, [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR), "-c", "-i", INSTANCE])
+        if not self._wait_once(max(1, math.ceil(remaining))):
             return False
         return _finish_check(self._log_base)
 
     def after_kill(self):
         """auto_daily 在"游戏已彻底退出"之后调用：换回用户自己的显示档（全屏）。"""
-        swap_display_profile(self.cfg, "fullscreen")
+        if not restore_stashed_settings(self.cfg):
+            swap_display_profile(self.cfg, "fullscreen")
 
     def stop(self):
         if self._guard is not None:
             self._guard.set()
         if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                log.error("[zzz] 引擎停止超时")
+        if self._cli_log not in (None, subprocess.DEVNULL):
+            self._cli_log.close()
+            self._cli_log = subprocess.DEVNULL

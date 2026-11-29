@@ -1,0 +1,143 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import auto_daily as daily
+from instance_lock import InstanceLock
+
+
+class DailyTests(unittest.TestCase):
+    def test_first_run_loads_example_without_writing_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "daily_config.yaml"
+            (Path(td) / "daily_config.example.yaml").write_text(
+                "scheduler: {}\ngames: {}\n", encoding="utf-8")
+            with patch.object(daily, "CONFIG", path):
+                self.assertEqual(daily.load_config(), {"scheduler": {}, "games": {}})
+            self.assertFalse(path.exists())
+
+    def test_invalid_config_reports_validation_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "daily_config.yaml"
+            path.write_text("games: []\n", encoding="utf-8")
+            with patch.object(daily, "CONFIG", path):
+                with self.assertRaises(ValueError):
+                    daily.load_config()
+
+    def test_dry_run_never_syncs_tasks_or_restores_display(self):
+        cfg = {"scheduler": {"run_order": ["genshin"]},
+               "games": {"genshin": {"enabled": True}}}
+        with patch.object(daily, "load_config", return_value=cfg), \
+                patch.object(daily, "_sync_task_time") as sync, \
+                patch.object(daily, "_final_display_safety") as restore, \
+                patch.object(daily, "PAUSE_FILE", Path("nonexistent-test-pause")), \
+                patch.object(daily, "_write_results") as results:
+            self.assertEqual(daily._main_inner(["--dry-run"]), 0)
+            sync.assert_not_called()
+            restore.assert_not_called()
+            results.assert_not_called()
+
+    def test_paused_run_does_not_even_load_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            pause = Path(td) / "PAUSED"
+            pause.write_text("manual login needed", encoding="utf-8")
+            with patch.object(daily, "PAUSE_FILE", pause), \
+                    patch.object(daily, "load_config") as load:
+                self.assertEqual(daily._main_inner([]), 3)
+                load.assert_not_called()
+                self.assertTrue(pause.exists())
+
+    def test_risk_lock_is_checked_before_consuming_flags_or_syncing_tasks(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(daily, "PAUSE_FILE", Path(td) / "PAUSED"), \
+                    patch.object(daily, "_automation_block_reason", return_value="risk"), \
+                    patch.object(daily, "load_config") as load, \
+                    patch.object(daily, "_take_flag") as flag, \
+                    patch.object(daily, "_sync_task_time") as sync:
+                self.assertEqual(daily._main_inner([]), 3)
+                load.assert_not_called()
+                flag.assert_not_called()
+                sync.assert_not_called()
+
+    def test_failed_game_does_not_hide_next_game_or_success_exit_code(self):
+        cfg = {"scheduler": {"run_order": ["genshin", "starrail"]}, "games": {}}
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(daily, "load_config", return_value=cfg), \
+                    patch.object(daily, "PAUSE_FILE", Path(td) / "PAUSED"), \
+                    patch.object(daily, "_automation_block_reason", return_value=""), \
+                    patch.object(daily, "_take_flag", return_value=""), \
+                    patch.object(daily, "_sync_task_time"), \
+                    patch.object(daily, "_boot_guard"), \
+                    patch.object(daily, "_final_display_safety"), \
+                    patch.object(daily, "_write_results"), \
+                    patch.object(daily, "run_game", side_effect=["failed", "ok"]) as run:
+                self.assertEqual(daily._main_inner([]), 1)
+                self.assertEqual(run.call_count, 2)
+
+    def test_adapter_build_error_is_a_game_failure(self):
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", return_value=False), \
+                patch.object(daily, "build_adapter", side_effect=RuntimeError("bad tool")):
+            self.assertEqual(daily.run_game("genshin", {"genshin": {}}), "error")
+
+    def test_display_restore_error_does_not_escape_game_cleanup(self):
+        adapter = Mock()
+        adapter.wait.return_value = True
+        cfg = {"genshin": {"display": {"auto_switch_window": True}}}
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", return_value=False), \
+                patch.object(daily, "build_adapter", return_value=adapter), \
+                patch.object(daily.display_mode, "snapshot_for_restore", return_value=({}, "current")), \
+                patch.object(daily.display_mode, "set_windowed"), \
+                patch.object(daily.display_mode, "restore", side_effect=OSError("locked")), \
+                patch.object(daily, "kill_game", return_value=True), \
+                patch("adl_guard.check_and_repair", return_value={}), \
+                patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.snapshot_adl"):
+            self.assertEqual(daily.run_game("genshin", cfg), "error")
+
+    def test_already_running_game_is_left_untouched(self):
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", return_value=True), \
+                patch.object(daily, "build_adapter") as build, \
+                patch.object(daily.display_mode, "set_windowed") as display:
+            self.assertEqual(daily.run_game("genshin", {"genshin": {}}), "busy")
+            build.assert_not_called()
+            display.assert_not_called()
+
+    def test_game_reappearing_during_cleanup_blocks_display_write(self):
+        adapter = Mock()
+        adapter.wait.return_value = True
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", side_effect=[False, True]), \
+                patch.object(daily, "build_adapter", return_value=adapter), \
+                patch.object(daily.display_mode, "snapshot_for_restore", return_value=({}, "current")), \
+                patch.object(daily.display_mode, "set_windowed"), \
+                patch.object(daily.display_mode, "restore") as restore, \
+                patch.object(daily, "kill_game", return_value=True), \
+                patch("adl_guard.check_and_repair", return_value={}), \
+                patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.snapshot_adl"):
+            self.assertEqual(daily.run_game("genshin", {"genshin": {}}), "error")
+            restore.assert_not_called()
+
+
+class LockTests(unittest.TestCase):
+    def test_exclusive_lock_and_stale_file_recovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "daily.lock"
+            first, second = InstanceLock(path), InstanceLock(path)
+            self.assertTrue(first.acquire())
+            try:
+                self.assertFalse(second.acquire())
+            finally:
+                first.release()
+            self.assertTrue(second.acquire())
+            second.release()
+            self.assertTrue(path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

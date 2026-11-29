@@ -8,6 +8,7 @@
 #   python display_mode.py <game> set-windowed           设置成 1920x1080 窗口化
 #   python display_mode.py <game> restore <snapshot.json> 恢复快照
 import winreg, json, os, sys
+import tempfile
 
 # 控制台/管道统一 UTF-8，避免中文在 cp1252 环境打印崩溃（定时任务里踩过）
 for _s in (sys.stdout, sys.stderr):
@@ -87,6 +88,9 @@ def read_value(reg_path, name, default=(None, None)):
 
 
 def write_value(reg_path, name, value, typ):
+    game = next((g for g, spec in GAME_KEYS.items() if spec["reg"] == reg_path), None)
+    if game is None or name not in _all_keys(game):
+        raise ValueError("拒绝写非显示类注册表值: %s" % name)
     with _open(reg_path, winreg.KEY_SET_VALUE) as k:
         winreg.SetValueEx(k, name, 0, typ, value)
 
@@ -160,9 +164,21 @@ def set_windowed(game, width=AUTO_WIDTH, height=AUTO_HEIGHT):
 
 def restore(game, state):
     g = GAME_KEYS[game]
+    unknown = set(state) - set(_all_keys(game))
+    if unknown:
+        raise ValueError("显示档包含非显示类注册表值，已拒绝写入: %s" % ", ".join(sorted(unknown)))
     n_written = 0
     for name, info in state.items():
         value, typ = _restore_value(name, info)
+        if typ is None or value is None:
+            # Restore absence as well: otherwise a first-run snapshot leaves the
+            # automation-created window/fullscreen values permanently in place.
+            try:
+                with _open(g["reg"], winreg.KEY_SET_VALUE) as k:
+                    winreg.DeleteValue(k, name)
+            except FileNotFoundError:
+                pass
+            continue
         if typ is not None and value is not None:
             write_value(g["reg"], name, value, typ)
             n_written += 1
@@ -199,23 +215,34 @@ def is_automation_state(state, game) -> bool:
         w = state[g["width"]]["value"]
         h = state[g["height"]]["value"]
         f = state[g["fullscreen"]]["value"]
-    except Exception:
+        return (int(w), int(h)) == (AUTO_WIDTH, AUTO_HEIGHT) and int(f) != 1
+    except (KeyError, TypeError, ValueError):
         return False
-    return (int(w), int(h)) == (AUTO_WIDTH, AUTO_HEIGHT) and int(f) != 1
 
 
 def load_profiles() -> dict:
     try:
         with open(PROFILE_FILE, "r", encoding="utf-8") as fp:
-            return json.load(fp)
+            data = json.load(fp)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def save_profiles(d: dict) -> None:
     os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-    with open(PROFILE_FILE, "w", encoding="utf-8") as fp:
-        json.dump(d, fp, ensure_ascii=False, indent=2)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(PROFILE_FILE),
+                                         suffix=".tmp", delete=False) as fp:
+            temp_path = fp.name
+            json.dump(d, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(temp_path, PROFILE_FILE)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def user_state(game):

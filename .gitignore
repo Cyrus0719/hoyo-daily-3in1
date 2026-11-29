@@ -6,8 +6,10 @@ config/backup/
 # 「记住的账号」快照/备份：里面是登录 token 的密文，绝不上传
 config/adl_snapshots/
 config/adl_backups/
+config/login_safety.*
 config/zzz_display_profiles/
 downloads/
+dist/
 tools/
 OneDragon-ref/
 __pycache__/

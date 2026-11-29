@@ -74,12 +74,10 @@ def _newest(pattern_dir: Path, pattern: str):
 
 def _parse_daily_log(limit=4000):
     """从总控日志里取三个游戏最近一次的结果 + 最近一次整体结束时间。"""
-    if not DAILY_LOG.is_file():
-        return {}, ""
     try:
-        rows = _tail(DAILY_LOG, limit)[0].splitlines()
+        rows = _tail(DAILY_LOG, limit)[0].splitlines() if DAILY_LOG.is_file() else []
     except OSError:
-        return {}, ""
+        rows = []
     out = {}
     last_ts = ""
     for line in rows:
@@ -89,12 +87,22 @@ def _parse_daily_log(limit=4000):
         m2 = re.search(r"\[(\w+)\] 执行结束 ok=(True|False)", line)
         if m2 and m2.group(1) in GAME_KEYS:
             out[m2.group(1)] = {"ok": m2.group(2) == "True", "at": last_ts}
+    try:
+        result = json.loads((LOG_DIR / "last_run.json").read_text(encoding="utf-8"))
+        finished = result.get("finished_at") or ""
+        for key, status in (result.get("results") or {}).items():
+            if key in GAME_KEYS and status in ("ok", "failed", "error", "blocked", "skip"):
+                if finished >= (out.get(key) or {}).get("at", ""):
+                    out[key] = {"ok": status == "ok", "status": status, "at": finished}
+        last_ts = max(last_ts, finished)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     return out, last_ts
 
 
 _RUN_CACHE = {"ts": 0.0, "names": []}
 _RUN_NAMES = ("yuanshen.exe", "starrail.exe", "zenlesszonezero.exe",
-              "bettergi.exe", "march7th assistant.exe")
+              "bettergi.exe", "march7th assistant.exe", "march7th launcher.exe", "m7a.exe")
 
 
 def _running_procs():
@@ -131,14 +139,15 @@ def summary():
     except Exception:  # noqa: BLE001
         pass
     sched_cfg = (cfg.get("scheduler") or {}) if isinstance(cfg, dict) else {}
+    login = login_state()
     games = []
     for key, name in GAMES:
         g = ((cfg.get("games") or {}).get(key) or {}) if isinstance(cfg, dict) else {}
         run = runs.get(key)
         games.append({
             "key": key, "name": name, "enabled": bool(g.get("enabled", True)),
-            "last": ({"ok": run["ok"], "at": run["at"]} if run else None),
-            "auto_login": bool(g.get("auto_login", True)),
+            "last": ({"ok": run["ok"], "at": run["at"], "status": run.get("status", "ok" if run["ok"] else "failed")} if run else None),
+            "auto_login": bool(login.get("enabled")) and g.get("auto_login", True) is True,
         })
     return {
         "now": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -153,7 +162,19 @@ def summary():
         "last_activity": last_ts,
         "running": _running_procs(),
         "job": dict(JOB),
+        "login": login,
+        "paused": (LOG_DIR / "PAUSED").is_file(),
     }
+
+
+def login_state():
+    """Only fixed explanations and status flags; never return stored credentials."""
+    try:
+        import login_helper
+        return login_helper.login_status()
+    except Exception:
+        return {"enabled": False, "blocked": False, "paused": (LOG_DIR / "PAUSED").is_file(),
+                "reason": "登录保护状态暂不可用，请查看总控日志", "next_attempt_at": 0}
 
 
 # --------------------------------------------------------------------------- 原神一条龙
@@ -259,6 +280,7 @@ def setup_state():
     acc = _doc("accounts")
     st = tm.status()
     installed = st.get("installed") or {}
+    login = login_state()
 
     games = []
     for key, name in GAMES:
@@ -277,11 +299,13 @@ def setup_state():
             "installed": bool(installed.get(tk)),
             "path": path, "has_path": bool(path) and Path(path).exists(),
             "has_account": bool(a.get("account")) and bool(a.get("password")),
-            "auto_login": bool(g.get("auto_login", True)),
+            "auto_login": bool(login.get("enabled")) and g.get("auto_login", True) is True,
         })
 
     steps = []
     for gm in games:
+        if not gm["enabled"]:
+            continue
         if not gm["installed"]:
             steps.append({"id": "install_" + gm["tool"], "page": "tools", "done": False,
                           "title": "下载安装 %s（%s）" % (gm["tool_label"], gm["name"]),
@@ -290,10 +314,6 @@ def setup_state():
             steps.append({"id": "path_" + gm["key"], "page": gm["key"], "done": False,
                           "title": "填 %s 的游戏路径" % gm["name"],
                           "hint": "在「%s」页顶部，填到 xxx.exe；程序靠它启动游戏、判断有没有开着。" % gm["name"]})
-        elif not gm["has_account"]:
-            steps.append({"id": "account_" + gm["key"], "page": "accounts", "done": False,
-                          "title": "填 %s 的账号密码（可选）" % gm["name"],
-                          "hint": "填了掉登录时能自动填账号密码；不填就得自己手动登。绝不用手机验证码。"})
     if not (sched.get("daily_time") or ""):
         steps.append({"id": "time", "page": "schedule", "done": False,
                       "title": "定个每天自动跑的时间",
@@ -328,9 +348,8 @@ def accounts_get():
         sec = (doc or {}).get(key) or {}
         out.append({"game": key, "name": name,
                     "account": _mask(sec.get("account")),
-                    "has_password": bool(sec.get("password")),
-                    "raw_account": sec.get("account") or ""})
-    return {"games": out, "path": "config/accounts.yaml"}
+                    "has_password": bool(sec.get("password"))})
+    return {"games": out, "path": "config/accounts.yaml", "login": login_state()}
 
 
 def accounts_save(payload):
@@ -378,19 +397,30 @@ def set_schedule(payload):
 # --------------------------------------------------------------------------- 运行
 def run_now(payload):
     mode = str(payload.get("mode") or "all")
+    if mode not in ("all", *GAME_KEYS):
+        raise ValueError("未知的游戏: %s" % mode)
+    import login_helper
+    reason = login_helper.automation_block_reason("" if mode == "all" else mode)
+    if (LOG_DIR / "PAUSED").is_file() or reason:
+        return {"ok": False, "error": reason or "自动运行已暂停，请先在账号与登录页查看处理说明"}
     with JOB_LOCK:
         if JOB["running"]:
             return {"ok": False, "msg": "已经有一次运行在进行中"}
         JOB.update({"running": True, "mode": mode, "code": None, "msg": "",
                     "started": time.strftime("%H:%M:%S"), "since": time.time()})
     if mode == "all":
-        r = subprocess.run(["schtasks", "/Run", "/TN", task_sched.TASK_NAME],
-                           capture_output=True, text=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            r = subprocess.run(["schtasks", "/Run", "/TN", task_sched.TASK_NAME],
+                               capture_output=True, text=True, timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            with JOB_LOCK:
+                JOB.update({"running": False, "code": -1, "msg": "启动失败: %s" % type(e).__name__})
+            return {"ok": False, "error": JOB["msg"]}
         ok = r.returncode == 0
         with JOB_LOCK:
             JOB.update({"running": False, "code": r.returncode,
-                        "msg": "已通过计划任务启动（有管理员权限，无 UAC）" if ok else
+                        "msg": "已向计划任务提交启动请求；是否完成请查看最新运行结果与总控日志" if ok else
                                ("启动失败: " + (r.stdout or r.stderr or "").strip()[:200])})
         return {"ok": ok, "msg": JOB["msg"]}
     if mode not in GAME_KEYS:
@@ -456,9 +486,11 @@ def tools_install(payload):
     key = str(payload.get("key") or "")
     if key not in tm.TOOLS:
         raise ValueError("未知工具: %s" % key)
-    if tm.STATE.get("running"):
+    _RUN_CACHE["ts"] = 0
+    if _running_procs() or tm.tool_running(key):
+        return {"ok": False, "error": "请先退出游戏和上游工具，再下载安装更新，以免覆盖正在使用的配置"}
+    if not tm.start_install([key]):
         return {"ok": False, "msg": "已有下载任务在进行: %s" % tm.STATE.get("phase")}
-    threading.Thread(target=tm.install, kwargs={"keys": [key]}, daemon=True).start()
     return {"ok": True, "msg": "已开始下载 %s" % key}
 
 
@@ -468,6 +500,21 @@ def tools_launch(payload):
     if not meta:
         raise ValueError("未知工具: %s" % key)
     exe_rel = meta.get("exe")
+    if key == "onedragon":
+        tool = BASE / meta["target"]
+        script = tool / "src" / "zzz_od" / "gui" / "app.py"
+        if not script.is_file():
+            return {"ok": False, "error": "还没安装完整的 OneDragon，请先下载或更新"}
+        interpreters = [tool / ".venv" / "Scripts" / "pythonw.exe", tool / ".venv" / "Scripts" / "python.exe",
+                        tool / ".env" / "python" / "pythonw.exe", tool / ".env" / "python" / "python.exe"]
+        interpreter = next((p for p in interpreters if p.is_file()), None)
+        if interpreter is None:
+            return {"ok": False, "error": "未找到 OneDragon 运行时，请用上游安装器完成运行时安装后重试"}
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(tool / "src")
+        subprocess.Popen([str(interpreter), str(script)], cwd=str(tool), env=env,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return {"ok": True, "msg": "已启动 OneDragon"}
     exe = (BASE / exe_rel) if exe_rel else None
     if not exe or not exe.is_file():
         return {"ok": False, "msg": "还没安装（先点『下载/更新』）"}
@@ -556,7 +603,7 @@ _OUR_LABELS = {
     "party_name": "打本队伍名", "stall_minutes": "卡死判定（分钟）", "resin_policy": "树脂策略",
     "fuel_policy": "开拓力策略", "battery_policy": "电量策略", "do_daily": "做每日",
     "claim_rewards": "领奖励", "do_commissions": "每日委托", "claim_welkin": "领月卡",
-    "claim_katheryne": "凯瑟琳奖励", "mode": "客户端模式", "auto_login": "掉登录时自动登录",
+    "claim_katheryne": "凯瑟琳奖励", "mode": "客户端模式", "auto_login": "允许登录辅助（受全局保护限制）",
     "display": "窗口设置",
 }
 
@@ -594,15 +641,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
+        if n > 2_000_000:
+            raise ValueError("请求内容超过 2 MB")
         if n <= 0:
             return {}
         raw = self.rfile.read(n)
-        return json.loads(raw.decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("请求根节点必须是 JSON 对象")
+        return value
+
+    def _trusted_request(self):
+        from urllib.parse import urlsplit
+        port = self.server.server_port
+        hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port}
+        host = self.headers.get("Host", "").lower()
+        if host not in hosts or self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+            self._err("配置中心只接受本机同源请求", 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if parsed.scheme != "http" or parsed.netloc.lower() != host:
+                self._err("已拒绝其它网页发起的请求", 403)
+                return False
+        return True
 
     # ---- 静态
     def _static(self, rel):
         p = (WEB / rel).resolve()
-        if not str(p).startswith(str(WEB.resolve())) or not p.is_file():
+        if not p.is_relative_to(WEB.resolve()) or not p.is_file():
             self._send(404, b"not found", "text/plain; charset=utf-8")
             return
         ctype = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -613,6 +681,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET
     def do_GET(self):  # noqa: N802
+        if not self._trusted_request():
+            return
         path = self.path.split("?")[0]
         qs = {}
         if "?" in self.path:
@@ -679,6 +749,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST
     def do_POST(self):  # noqa: N802
+        if not self._trusted_request():
+            return
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return self._err("请求类型必须是 application/json", 415)
         path = self.path.split("?")[0]
         try:
             body = self._body()
@@ -767,8 +841,16 @@ def _open_browser(url: str) -> None:
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     no_browser = "--no-browser" in argv
-    if _is_ours(DEFAULT_PORT):
-        url = "http://127.0.0.1:%d/" % DEFAULT_PORT
+    candidates = [DEFAULT_PORT]
+    try:
+        saved_port = int(PID_FILE.read_text(encoding="utf-8").strip())
+        if DEFAULT_PORT <= saved_port <= 8999 and saved_port not in candidates:
+            candidates.insert(0, saved_port)
+    except (OSError, ValueError):
+        pass
+    existing = next((p for p in candidates if _is_ours(p)), None)
+    if existing is not None:
+        url = "http://127.0.0.1:%d/" % existing
         print("配置中心已经在运行: %s" % url)
         if not no_browser:
             _open_browser(url)
