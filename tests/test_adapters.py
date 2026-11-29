@@ -268,6 +268,15 @@ class ZZZRegressionTests(unittest.TestCase):
     def test_runner_imports_shared_helper_and_resumes_fake_engine_after_login(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            # Exercise the real first-party modules in an isolated installation.
+            # The user's real PAUSED/config files must not affect a fake engine.
+            project = root / "hoyo"
+            (project / "adapters").mkdir(parents=True)
+            source = zzz.SAFE_RUNNER.resolve().parents[1]
+            for module in ("login_helper.py", "win_guard.py", "game_proc.py", "instance_lock.py", "ocr_helper.py"):
+                (project / module).write_bytes((source / module).read_bytes())
+            runner = project / "adapters" / "onedragon_safe_runner.py"
+            runner.write_bytes(zzz.SAFE_RUNNER.read_bytes())
             account_dir = root / "src" / "one_dragon" / "base" / "config"
             account_dir.mkdir(parents=True)
             (account_dir / "game_account_config.py").write_text(
@@ -305,7 +314,7 @@ class ZZZRegressionTests(unittest.TestCase):
                 "assert EnterGame().check_login_related(None)=='continue-current-engine'\n"
                 "assert len(calls)==1\n"
                 "print('SHARED_LOGIN_ENGINE_CONTINUED')\n", encoding="utf-8")
-            result = subprocess.run([sys.executable, str(zzz.SAFE_RUNNER), str(root),
+            result = subprocess.run([sys.executable, str(runner), str(root),
                                      "--hoyo-auto-login", "-i", "1"], capture_output=True,
                                     timeout=15, env={**os.environ, "PYTHONIOENCODING": "cp1252"})
             self.assertEqual(result.returncode, 0, result.stderr)
