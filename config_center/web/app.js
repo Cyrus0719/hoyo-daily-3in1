@@ -164,7 +164,15 @@
         r = await postJSON('/accounts', payload);
         if (fail(r)) { bad = true; continue; }
         acknowledge(items);
-        msgs.push('账号已保存');
+        var passwordGames = items.filter(function (it) { return /\.password$/.test(it.path) && it.value !== ''; });
+        if (passwordGames.length) {
+          var names = { genshin: '原神', starrail: '崩铁', zzz: '绝区零' };
+          var titles = passwordGames.map(function (it) { return names[it.path.split('.')[0]] || it.path.split('.')[0]; });
+          var newerDraft = passwordGames.some(function (it) { return S.pending.has(it.fid + '|' + it.path); });
+          msgs.push(titles.join('、') + '密码已更新并保存。' + (newerDraft
+            ? '保存期间新输入的修改仍待保存。'
+            : '输入框已清空以保护隐私；留空会保留已保存密码。'));
+        } else msgs.push('账号设置已保存');
         continue;
       }
       if (fid === 'ours') {
@@ -1968,6 +1976,7 @@
     v.appendChild(lc);
     var c1 = card('账号与密码', '填写账号后点击底部保存。只有总开关和本游戏允许开关均开启，且账号密码完整时，才会尝试自动登录。' +
       '密码明文保存在本机 config/accounts.yaml（已加进 .gitignore，不会进 GitHub）。');
+    if (a.saved_at) c1.appendChild(hint('账号配置最近保存：' + a.saved_at));
     var tb = el('table', 'tb');
     var thr = el('tr');
     ['游戏', '账号', '密码', '允许自动登录', '每天自动跑'].forEach(function (h) {
@@ -1998,18 +2007,27 @@
       var pwd = el('input', 'w-md');
       pwd.type = 'password';
       pwd.placeholder = g.has_password ? '已保存（留空=不改）' : '未保存';
+      pwd.setAttribute('aria-label', g.name + '新密码（留空保留已保存密码）');
       pwd.autocomplete = 'new-password';
       pwd.value = pv('accounts', g.game + '.password', '');
+      var passwordSaved = badge(g.has_password ? '密码已保存（输入框留空会保留）' : '尚未保存密码', g.has_password ? 'ok' : 'dim');
+      var passwordDraft = el('div', 'hint mt8', pwd.value ? '本次新密码尚未保存' : '');
       pwd.oninput = function () {
         if (!pwd.value) {
           S.pending.delete('accounts|' + g.game + '.password');
+          passwordDraft.textContent = '';
           updateSaveBar();
           return;
         }
         pwd.classList.add('dirty');
+        passwordDraft.textContent = '本次新密码尚未保存';
         setPending('accounts', g.game + '.password', pwd.value);
       };
       td2.appendChild(pwd);
+      var passwordState = el('div', 'mt8');
+      passwordState.appendChild(passwordSaved);
+      td2.appendChild(passwordState);
+      td2.appendChild(passwordDraft);
       tr.appendChild(td2);
       var td3 = el('td', 'c');
       var gf = ((ours.games || {})[g.game] || {}).fields || {};

@@ -540,7 +540,12 @@ def apply_ops(meta, doc, ops, ref=None):
         if kind == "set":
             old_raw = get_path(doc, path, "<不存在>")
             old = old_raw if old_raw != "<不存在>" else get_path(ref if ref is not None else doc, path, "<不存在>")
-            new = coerce(op.get("value"), old if old != "<不存在>" else op.get("value"))
+            if meta.get("special") == "accounts" and _split(path)[-1] in ("account", "password"):
+                # Old hand-written YAML may have parsed an unquoted numeric/bool
+                # credential as a scalar. Credentials are always literal text.
+                new = str(op.get("value") if op.get("value") is not None else "")
+            else:
+                new = coerce(op.get("value"), old if old != "<不存在>" else op.get("value"))
             if old_raw != "<不存在>" and old_raw == new:
                 continue
             _materialize(doc, ref, path)

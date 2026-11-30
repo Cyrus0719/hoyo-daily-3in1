@@ -391,7 +391,15 @@ def accounts_get():
                     "login_reason": reason, "missing_credentials": needs,
                     "next_attempt_at": game_status.get("next_attempt_at", 0),
                     "cooldown_active": bool(game_status.get("cooldown_active"))})
+    saved_at = ""
+    path = meta.get("path")
+    if path is not None:
+        try:
+            saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(Path(path).stat().st_mtime))
+        except OSError:
+            pass
     return {"games": out, "path": "config/accounts.yaml", "login": status,
+            "saved_at": saved_at,
             "configured_auto_login": status.get("configured_enabled", configured)}
 
 

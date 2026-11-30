@@ -67,3 +67,96 @@ test('unrelated unsaved settings do not prevent explicit login opt-in', async ()
   assert.equal(helper.requests.length, 1);
   assert.equal(helper.requests[0].body.enabled, true);
 });
+
+const saveSnippet = source.match(/  async function saveAll\(\) \{[\s\S]*?\n  \}/)[0];
+const accountsSnippet = source.match(/  async function pageAccounts\(v\) \{[\s\S]*?\n  \}/)[0];
+
+function accountPageFixture({failSave = false} = {}) {
+  const store = {genshin: {account: 'fixture-user@example.invalid'}};
+  const state = {pending: new Map(), saving: false};
+  const messages = [], requests = [];
+  const node = (tag, cls, text = '') => ({
+    tag, className: cls, textContent: text, children: [], dataset: {}, value: '',
+    classList: {add() {}},
+    appendChild(child) {this.children.push(child); return child;},
+    setAttribute(key, value) {this[key] = value;},
+  });
+  const view = node('main');
+  const context = {
+    S: state, Date,
+    el: node,
+    clear: v => {v.children = [];},
+    card: (title, description) => {
+      const result = node('section');
+      result.appendChild(node('h2', '', title));
+      result.appendChild(node('p', '', description));
+      return result;
+    },
+    hint: text => node('p', '', text),
+    badge: text => node('span', '', text),
+    loginNotice() {},
+    switchBox: () => ({...node('button'), onclick() {}}),
+    pv: (fid, path, fallback) => state.pending.get(fid + '|' + path)?.value ?? fallback,
+    setPending: (fid, path, value) => state.pending.set(fid + '|' + path, {fid, path, value}),
+    updateSaveBar() {}, markSaved() {}, fidLabel: fid => fid,
+    toast: message => messages.push(message),
+    fail: response => response?.ok === false,
+    loadOurs: async () => ({games: {}}),
+    getJSON: async () => ({
+      configured_auto_login: false, login: {configured_enabled: false},
+      saved_at: store.genshin.password ? '2026-11-30 08:00:00' : '',
+      games: [{game: 'genshin', name: '原神', account: 'fix***lid',
+        has_password: !!store.genshin.password, missing_credentials: []}],
+    }),
+    postJSON: async (path, body) => {
+      requests.push({path, body});
+      if (failSave) return {ok: false, error: 'Synthetic write failure'};
+      assert.equal(path, '/accounts');
+      Object.assign(store.genshin, body.genshin);
+      return {ok: true};
+    },
+  };
+  const page = vm.runInNewContext(accountsSnippet + '\npageAccounts', context);
+  context.render = async () => page(view);
+  const save = vm.runInNewContext(saveSnippet + '\nsaveAll', context);
+  const nodes = current => [current, ...current.children.flatMap(nodes)];
+  const password = () => nodes(view).find(item => item.tag === 'input' && item.type === 'password');
+  const visibleText = () => nodes(view).map(item => item.textContent).join('\n');
+  return {store, state, messages, requests, page, view, save, password, visibleText};
+}
+
+test('password save clears only the input and persistently confirms the saved password', async () => {
+  const fixture = accountPageFixture();
+  const replacement = '  00123/Synthetic!  ';
+  await fixture.page(fixture.view);
+  fixture.password().value = replacement;
+  fixture.password().oninput();
+  assert.match(fixture.visibleText(), /本次新密码尚未保存/);
+  await fixture.save();
+  assert.equal(fixture.store.genshin.password, replacement);
+  assert.equal(fixture.password().value, '');
+  assert.equal(fixture.state.pending.size, 0);
+  assert.match(fixture.visibleText(), /密码已保存（输入框留空会保留）/);
+  assert.match(fixture.visibleText(), /账号配置最近保存/);
+  assert.match(fixture.messages.join('\n'), /原神密码已更新并保存/);
+  assert.match(fixture.messages.join('\n'), /输入框已清空以保护隐私/);
+  assert.ok(!fixture.visibleText().includes(replacement));
+  assert.ok(!fixture.messages.join('\n').includes(replacement));
+  await fixture.page(fixture.view);
+  assert.equal(fixture.password().value, '');
+  assert.match(fixture.visibleText(), /密码已保存（输入框留空会保留）/);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test('failed password save retains the new draft instead of claiming it was saved', async () => {
+  const fixture = accountPageFixture({failSave: true});
+  await fixture.page(fixture.view);
+  fixture.password().value = 'Synthetic/new-password';
+  fixture.password().oninput();
+  await fixture.save();
+  assert.equal(fixture.password().value, 'Synthetic/new-password');
+  assert.equal(fixture.store.genshin.password, undefined);
+  assert.equal(fixture.state.pending.size, 1);
+  assert.match(fixture.visibleText(), /本次新密码尚未保存/);
+  assert.ok(!fixture.messages.join('\n').includes('密码已更新并保存'));
+});

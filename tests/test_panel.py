@@ -14,6 +14,34 @@ from config_center import api
 
 
 class ConfigPrivacyTests(unittest.TestCase):
+    def test_password_replacement_keeps_literal_text_after_numeric_yaml_value(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            config = base / 'accounts.yaml'
+            config.write_text('genshin:\n  account: 12345678901\n  password: 1234\n', encoding='utf-8')
+            entries = [registry._entry('accounts', 'Accounts', config, 'yaml', 'all', special='accounts')]
+            with patch.object(registry, '_BUILTIN', entries), patch.object(registry, '_discover', return_value=[]), \
+                    patch.object(registry, 'BASE', base), patch.object(registry, 'BACKUP_DIR', base / 'backup'):
+                api.accounts_save({'genshin': {'password': 'Synthetic/Password!42'}})
+            saved = yaml.safe_load(config.read_text(encoding='utf-8'))
+            self.assertEqual(saved['genshin']['password'], 'Synthetic/Password!42')
+
+    def test_account_and_password_keep_leading_zeros_and_symbols_after_old_yaml_scalars(self):
+        cases = ((old, replacement) for old in ('1234', 'false', '1.25')
+                 for replacement in ('0088/Ab*!:中', '  00123/Synthetic!  ', '00001234'))
+        for old, replacement in cases:
+            with self.subTest(old_type=old, replacement_type='literal-string'), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                config = base / 'accounts.yaml'
+                config.write_text('genshin:\n  account: 12345678901\n  password: ' + old + '\n', encoding='utf-8')
+                entries = [registry._entry('accounts', 'Accounts', config, 'yaml', 'all', special='accounts')]
+                with patch.object(registry, '_BUILTIN', entries), patch.object(registry, '_discover', return_value=[]), \
+                        patch.object(registry, 'BASE', base), patch.object(registry, 'BACKUP_DIR', base / 'backup'):
+                    api.accounts_save({'genshin': {'account': '00123456789', 'password': replacement}})
+                saved = yaml.safe_load(config.read_text(encoding='utf-8'))
+                self.assertEqual(saved['genshin']['account'], '00123456789')
+                self.assertEqual(saved['genshin']['password'], replacement)
+
     def test_global_toggle_reflects_legacy_environment_opt_in(self):
         docs = {'ours': {'scheduler': {}, 'games': {}}, 'accounts': {}}
         def load(fid): return {}, docs[fid], ''
