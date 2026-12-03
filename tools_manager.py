@@ -6,7 +6,7 @@
   - onedragon  -> OneDragon-ref/（自带 runtime 的官方打包版）
 支持代理、断点重下（临时文件）、进度回调。仅下载官方发布物，不修改其内容。
 """
-import json, os, re, shutil, stat, subprocess, tempfile, threading, time, urllib.request, zipfile
+import hashlib, json, os, re, shutil, stat, subprocess, tempfile, threading, time, tomllib, urllib.request, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,11 +37,14 @@ TOOLS = {
     },
     "onedragon": {
         "repo": "OneDragon-Anything/ZenlessZoneZero-OneDragon",
-        "match": "WithRuntime-Full", "ext": ".zip",
+        # The RuntimeLauncher bundle embeds a frozen Python, not an interpreter
+        # capable of running our bounded login wrapper. The Environment bundle
+        # contains source, models, a standalone Python and offline wheels.
+        "match": "Full-Environment", "ext": ".zip",
         "target": "OneDragon-ref",
-        "preserve": ["config", ".env", ".venv", ".install", ".git", ".log", "logs", "plugins"],
+        "preserve": ["config", ".env", ".venv", ".hoyo-runtime", ".git", ".log", "logs", "plugins"],
         "exe": "",
-        "desc": "绝区零 · OneDragon（自带运行时的官方打包版）",
+        "desc": "绝区零 · OneDragon（官方完整环境包，自动准备离线运行环境）",
     },
 }
 
@@ -335,7 +338,7 @@ def _is_link(path):
     return path.is_symlink() or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def extract(archive: Path, target: Path, preserve=(), expected=""):
+def extract(archive: Path, target: Path, preserve=(), expected="", prepare=None):
     """先完整解压校验，再合并更新；保留用户数据，并备份将保留的内容。"""
     archive, target = Path(archive), Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -408,6 +411,10 @@ def extract(archive: Path, target: Path, preserve=(), expected=""):
                 shutil.copytree(item, dst, dirs_exist_ok=True)
             else:
                 shutil.copy2(item, dst)
+        # Environment installation and probes can fail. Run them against the
+        # complete staged tree before renaming or changing the current tool.
+        if prepare is not None:
+            prepare(src)
         rollback = None
         if target.exists():
             rollback = Path(tempfile.mkdtemp(prefix=".%s-previous-" % target.name, dir=target.parent))
@@ -439,6 +446,7 @@ def tool_running(key: str):
     literal = "'" + root.replace("'", "''") + "'"
     script = ("$ErrorActionPreference='Stop'; $root=" + literal + "; "
               "$running=Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and "
+              "-not ($_.CommandLine -and $_.CommandLine.Contains('HOYO_ENV_PROBE:')) -and "
               "(($_.ExecutablePath -and $_.ExecutablePath.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)) -or "
               "($_.CommandLine -and $_.CommandLine.IndexOf($root,[System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }; "
               "if($running){'RUNNING'}else{'STOPPED'}")
@@ -448,6 +456,187 @@ def tool_running(key: str):
     if result.returncode != 0 or result.stdout.strip() not in ("RUNNING", "STOPPED"):
         raise RuntimeError("无法确认工具是否退出，请先手动退出游戏和上游工具后重试")
     return result.stdout.strip() == "RUNNING"
+
+
+def onedragon_python(root=None, windowless=False):
+    """Resolve only a real interpreter, never the frozen RuntimeLauncher."""
+    root = Path(root).resolve() if root is not None else BASE / TOOLS["onedragon"]["target"]
+    directories = [root / ".hoyo-runtime" / "python", root / ".venv" / "Scripts",
+                   root / ".env" / "python", root / ".env", root / "venv" / "Scripts",
+                   root / "python"]
+    names = ("pythonw.exe", "python.exe") if windowless else ("python.exe",)
+    return next((directory / name for directory in directories for name in names
+                 if (directory / name).is_file()), None)
+
+
+def _project_requirements(root):
+    path = Path(root) / "pyproject.toml"
+    if not path.is_file():
+        return [], ">=3.11.9,<3.12"
+    project = tomllib.loads(path.read_text(encoding="utf-8-sig"))["project"]
+    dependencies = project.get("dependencies", [])
+    if (not isinstance(dependencies, list) or not dependencies
+            or any(not isinstance(item, str) or item.startswith("-")
+                   or any(char in item for char in ("\n", "\r", "@", ":", "/", "\\"))
+                   for item in dependencies)):
+        raise ValueError("上游依赖清单无法用于离线安装，请更新工具后重试")
+    return dependencies, str(project.get("requires-python") or ">=3.11.9,<3.12")
+
+
+def _environment_process(command, root, timeout):
+    environment = os.environ.copy()
+    for name in list(environment):
+        if name.upper() in ("PYTHONPATH", "PYTHONHOME") or name.upper().startswith("PIP_"):
+            environment.pop(name, None)
+    environment.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    return subprocess.run(command, cwd=str(root), env=environment, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+_ENV_PROBE = r'''
+import importlib, importlib.metadata, json, sys
+sys.path.insert(0, sys.argv[1])
+missing=[]
+for name in ('numpy', 'cv2', 'onnxruntime', 'PySide6.QtCore', 'win32api', 'win32gui', 'win32ui', 'pyautogui', 'onnxocr.onnx_paddleocr'):
+    try: importlib.import_module(name)
+    except Exception: missing.append(name)
+try:
+    from packaging.requirements import Requirement
+    from packaging.specifiers import SpecifierSet
+    if not SpecifierSet(sys.argv[3]).contains('.'.join(map(str,sys.version_info[:3]))): missing.append('Python版本')
+    for item in json.loads(sys.argv[2]):
+        requirement=Requirement(item)
+        if requirement.marker and not requirement.marker.evaluate(): continue
+        try: version=importlib.metadata.version(requirement.name)
+        except importlib.metadata.PackageNotFoundError: missing.append(requirement.name); continue
+        if not requirement.specifier.contains(version): missing.append(requirement.name)
+except Exception: missing.append('依赖版本检查')
+print('HOYO_ENV_PROBE:'+json.dumps({'ok':not missing,'missing':sorted(set(missing)), 'python':sys.version.split()[0]}))
+'''
+
+
+def _probe_onedragon(root, python):
+    try:
+        dependencies, python_version = _project_requirements(root)
+        process = _environment_process([str(python), "-I", "-c", _ENV_PROBE, str(Path(root) / "src"),
+                                        json.dumps(dependencies), python_version], root, timeout=45)
+        if process.returncode != 0:
+            return {"ok": False, "missing": ["运行环境无法启动（退出码 %s）" % process.returncode]}
+        results = [line[len("HOYO_ENV_PROBE:"):] for line in process.stdout.splitlines()
+                   if line.startswith("HOYO_ENV_PROBE:")]
+        result = json.loads(results[-1]) if results else {}
+        return result if isinstance(result.get("ok"), bool) else {"ok": False, "missing": ["运行环境检查"]}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return {"ok": False, "missing": ["运行环境检查"]}
+
+
+_READINESS_CACHE = {}
+_READINESS_LOCK = threading.Lock()
+_OCR_FILES = ("det.onnx", "rec.onnx", "cls.onnx", "ppocrv6_dict.txt")
+
+
+def readiness(key, force=False):
+    """Downloaded files and a runnable environment are separate first-use states."""
+    if key not in TOOLS:
+        raise ValueError("未知工具")
+    info = TOOLS[key]
+    root = BASE / info["target"]
+    installed = _installed(info)
+    result = {"state": "missing", "ready": False, "missing": [],
+              "message": "尚未下载，请点击准备工具", "setup_available": True, "warnings": []}
+    if not installed:
+        result["missing"] = ["上游程序"]
+        return result
+    if key != "onedragon":
+        result.update(state="ready", ready=True, message="程序文件已准备，可启动完成首次设置",
+                      setup_available=False)
+        return result
+    python = onedragon_python(root)
+    models = root / "assets" / "models" / "onnx_ocr" / "ppocrv6"
+    missing = (["独立 Python 运行环境"] if python is None else [])
+    if not all((models / name).is_file() for name in _OCR_FILES):
+        missing.append("OCR 识别模型")
+    if any(ord(char) > 127 or char.isspace() for char in str(root)):
+        result["warnings"].append("上游建议使用不含中文和空格的安装路径；如初始化失败，请换到英文目录后重试")
+    if not missing:
+        try:
+            signature = tuple((str(path), path.stat().st_size, path.stat().st_mtime_ns)
+                              for path in (python, root / "pyproject.toml") if path.is_file())
+        except OSError:
+            result.update(state="setup-required", missing=["运行环境准备中"],
+                          message="工具正在准备或更新，请稍后刷新")
+            return result
+        cache_key = str(root.resolve())
+        with _READINESS_LOCK:
+            cached = _READINESS_CACHE.get(cache_key)
+            if force or not cached or cached[0] != signature or time.monotonic() - cached[1] > 300:
+                cached = (signature, time.monotonic(), _probe_onedragon(root, python))
+                _READINESS_CACHE[cache_key] = cached
+        if not cached[2]["ok"]:
+            missing.extend(cached[2].get("missing") or ["Python 依赖"])
+    if missing:
+        result.update(state="setup-required", missing=missing,
+                      message="文件已下载，还需准备：" + "、".join(missing))
+    else:
+        result.update(state="ready", ready=True, message="运行环境检查通过，识别模型文件齐全", setup_available=False)
+    return result
+
+
+def prepare_onedragon(root=None):
+    """Build an isolated environment only from the official offline bundle."""
+    root = Path(root).resolve() if root is not None else BASE / TOOLS["onedragon"]["target"]
+    models = root / "assets" / "models" / "onnx_ocr" / "ppocrv6"
+    if not all((models / name).is_file() for name in _OCR_FILES):
+        raise RuntimeError("官方环境包缺少识别模型，请重新下载完整环境包")
+    python = onedragon_python(root)
+    if python is not None and _probe_onedragon(root, python)["ok"]:
+        _log("一条龙已有可用运行环境，保留现有环境")
+        return
+    python_zip = root / ".install" / "cpython-3.11.zip"
+    wheels_zip = root / ".install" / "ZenlessZoneZero-OneDragon-Environment.zip"
+    if not python_zip.is_file() or not wheels_zip.is_file():
+        raise RuntimeError("缺少官方离线环境包，请重新下载完整环境包")
+    dependencies, _version = _project_requirements(root)
+    if not dependencies:
+        raise RuntimeError("官方环境包缺少依赖清单，请重新下载完整环境包")
+    _log("自动准备一条龙独立运行环境（使用官方离线文件，无需安装系统 Python）")
+    STATE["phase"] = "准备一条龙运行环境…"
+    with tempfile.TemporaryDirectory(prefix=".hoyo-env-", dir=root) as temporary:
+        temporary = Path(temporary)
+        staged = temporary / "prepared"
+        extract(python_zip, staged / "python", expected="python.exe")
+        wheels = temporary / "wheels"
+        extract(wheels_zip, wheels)
+        if not list(wheels.glob("*.whl")):
+            raise RuntimeError("官方离线依赖包内没有可安装文件")
+        command = [str(staged / "python" / "python.exe"), "-I", "-m", "pip", "--isolated",
+                   "--disable-pip-version-check", "install", "--no-input", "--no-index",
+                   "--only-binary=:all:", "--find-links", str(wheels), *dependencies]
+        process = _environment_process(command, root, timeout=1800)
+        if process.returncode != 0:
+            raise RuntimeError("官方离线依赖安装失败，现有环境未修改；请重新准备或查看上游安装说明")
+        probe = _probe_onedragon(root, staged / "python" / "python.exe")
+        if not probe["ok"]:
+            raise RuntimeError("一条龙运行环境检查未通过：" + "、".join(probe.get("missing") or ["Python依赖"]))
+        (staged / "prepared.json").write_text(json.dumps({
+            "source": "official-full-environment", "python": probe.get("python"),
+            "pyproject_sha256": hashlib.sha256((root / "pyproject.toml").read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        target = root / ".hoyo-runtime"
+        previous = temporary / "previous"
+        if target.exists():
+            if _is_link(target):
+                raise RuntimeError("运行环境目录不允许链接")
+            os.replace(target, previous)
+        try:
+            os.replace(staged, target)
+        except OSError:
+            if previous.exists():
+                os.replace(previous, target)
+            raise
+    _READINESS_CACHE.pop(str(root.resolve()), None)
+    _log("一条龙独立运行环境与识别模型已准备完成")
 
 
 def install_one(key: str, proxy: str = "", token: str = ""):
@@ -473,7 +662,14 @@ def install_one(key: str, proxy: str = "", token: str = ""):
     expected = Path(info["exe"]).name if info.get("exe") else "src/zzz_od/gui/app.py"
     if tool_running(key):
         raise RuntimeError("工具已在下载期间启动，请退出后重试；安装包已保留")
-    extract(archive, BASE / info["target"], preserve=info.get("preserve", ()), expected=expected)
+    def prepare_stage(staged):
+        if key == "onedragon":
+            prepare_onedragon(staged)
+        if tool_running(key):
+            raise RuntimeError("工具已在准备期间启动，请退出后重试；现有安装未修改")
+    extract(archive, BASE / info["target"], preserve=info.get("preserve", ()),
+            expected=expected, prepare=prepare_stage)
+    _READINESS_CACHE.pop(str((BASE / info["target"]).resolve()), None)
     try:  # 记下这次装的是哪个 release，下次好比对（上游自己不一定写版本号）
         tag = info.get("tag") or latest_tag(info["repo"], proxy, token)
         if tag:
@@ -530,7 +726,8 @@ def _installed(info):
 def status():
     return {"running": STATE["running"], "tool": STATE["tool"], "phase": STATE["phase"],
             "percent": STATE["percent"], "done": STATE["done"], "log": STATE["log"][-40:],
-            "installed": {k: _installed(v) for k, v in TOOLS.items()}}
+            "installed": {k: _installed(v) for k, v in TOOLS.items()},
+            "readiness": {key: readiness(key) for key in TOOLS}}
 
 # ---------------------------------------------------------------- 版本 / 检查更新
 def _read(p: Path, n: int = 200) -> str:
