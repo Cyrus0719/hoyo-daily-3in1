@@ -341,6 +341,18 @@ class StarRailRegressionTests(unittest.TestCase):
 
 
 class ZZZRegressionTests(unittest.TestCase):
+    def test_new_isolated_runtime_is_shared_by_engine_and_ocr(self):
+        import login_helper
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            current = root / ".hoyo-runtime/python/python.exe"
+            legacy = root / ".venv/Scripts/python.exe"
+            for path in (current, legacy):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"synthetic-not-executed")
+            with patch.object(zzz, "ONE_DRAGON_DIR", root), patch.object(zzz, "PY", legacy):
+                self.assertEqual(zzz._runtime_python(), current)
+                self.assertEqual(login_helper._resolve_ocr_python(root), current)
     def test_risk_interrupts_wait_and_cannot_retry_or_close_game(self):
         adapter = zzz.ZZZAdapter({}, [])
         adapter.proc = Mock()

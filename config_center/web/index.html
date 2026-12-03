@@ -11,6 +11,7 @@
 <body>
 <div class="app">
   <aside class="sidebar">
+    <button id="btnCloseMenu" class="btn ghost mobile-nav" aria-label="关闭导航">关闭 ×</button>
     <div class="brand">
       <img class="logo" src="favicon.png" alt="">
       <div><b>HoYo 每日自动化</b><span>配置中心</span></div>
@@ -24,6 +25,7 @@
   </aside>
   <main class="main">
     <header class="topbar">
+      <button id="btnMenu" class="btn ghost mobile-nav" aria-label="展开导航" aria-expanded="false">☰</button>
       <div class="titles">
         <h1 id="pageTitle">总览</h1>
         <p id="pageSub"></p>
@@ -43,6 +45,7 @@
     <div id="view" class="view"></div>
   </main>
 </div>
+<button id="menuShade" class="menu-shade" aria-label="关闭导航菜单" hidden></button>
 
 <div id="savebar" class="savebar hidden">
   <span class="dot"></span>

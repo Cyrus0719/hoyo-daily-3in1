@@ -4,6 +4,46 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../config_center/web/app.js', import.meta.url), 'utf8');
+const readinessSnippet = source.match(/  function toolReadiness\(tool\) \{[\s\S]*?\n  \}/)[0];
+const prepareSnippet = source.match(/  async function prepareSelectedTools\(btn\) \{[\s\S]*?\n  \}/)[0];
+
+test('downloaded upstream entry is not shown ready when its runtime is missing', () => {
+  const read = vm.runInNewContext(readinessSnippet + '\ntoolReadiness');
+  assert.equal(read({installed: true, readiness: {ready: false, state: 'setup-required'}}).ready, false);
+});
+
+test('first-use preparation saves selected games then requests only missing dependencies', async () => {
+  const events = [], state = {pending: new Map()}, button = {disabled: false};
+  const prepare = vm.runInNewContext(prepareSnippet + '\nprepareSelectedTools', {
+    S: state,
+    saveAll: async () => events.push('save'),
+    getJSON: async () => ({requirements: [
+      {key: 'bettergi', readiness: {ready: true}},
+      {key: 'onedragon', readiness: {ready: false}},
+    ]}),
+    postJSON: async (path, body) => {events.push({path, keys: [...body.keys]}); return {ok: true};},
+    fail: () => false, toast() {}, render: async () => events.push('render'),
+  });
+  await prepare(button);
+  assert.equal(events[0], 'save');
+  assert.equal(events[1].path, '/tools/install');
+  assert.deepEqual(events[1].keys, ['onedragon']);
+  assert.equal(button.disabled, false);
+});
+
+test('failed first-use settings save prevents downloads and keeps the button usable', async () => {
+  const state = {pending: new Map([['unsaved', {}]])}, button = {disabled: false};
+  let requests = 0;
+  const prepare = vm.runInNewContext(prepareSnippet + '\nprepareSelectedTools', {
+    S: state, saveAll: async () => {}, toast() {},
+    getJSON: async () => {requests++;}, postJSON: async () => {requests++;},
+  });
+  await prepare(button);
+  assert.equal(requests, 0);
+  assert.equal(state.pending.size, 1);
+  assert.equal(button.disabled, false);
+});
+
 const snippet = source.match(/  function getJSON\(p\) \{[\s\S]*?\n  \}/)[0];
 function helper(response) {
   return vm.runInNewContext('var API="/api";\n' + snippet + '\ngetJSON', {

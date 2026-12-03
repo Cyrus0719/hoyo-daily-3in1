@@ -12,7 +12,7 @@ auto_login: false
 #
 # 总控
 scheduler:
-  enabled: true
+  enabled: false                        # 首次先配置并试跑，保存定时后再启用
   daily_time: "07:30"                    # 建议的每日时间（真正的定时由面板“保存定时”写入系统计划任务）
   run_order: [genshin, starrail, zzz]    # 依次运行顺序
   timeout_minutes: 120                   # 每款游戏总时限（分钟，包含重试）；优雅退出另留时间
@@ -29,8 +29,8 @@ games:
   genshin:
     enabled: true
     name: "原神"
-    client_path: "D:/Genshin Impact Game/YuanShen.exe"   # 改成你的实际路径（正斜杠）
-    party_name: "你的队伍名"                             # 打秘境用的队伍
+    client_path: ""                     # 在「开始使用」点浏览，选择 YuanShen.exe
+    party_name: ""                      # 留空使用当前队伍，也可填游戏内队伍名
     display: { auto_switch_window: true, auto_width: 1920, auto_height: 1080 }
     targets:
       # days = 只在哪些天打（支持 "周五~周日" / ["Friday","周六"]）；不写 = 每天
@@ -45,7 +45,7 @@ games:
   starrail:
     enabled: true
     name: "崩坏：星穹铁道"
-    client_path: "F:/Star Rail Game/StarRail.exe"        # 改成你的实际路径
+    client_path: ""                     # 选择 StarRail.exe
     display: { auto_switch_window: true, auto_width: 1920, auto_height: 1080 }
     targets:
       # [副本类型, 实例名, 次数]；runs=0 表示清空开拓力
@@ -54,7 +54,7 @@ games:
   zzz:
     enabled: true
     name: "绝区零"
-    client_path: "D:/ZenlessZoneZero Game/ZenlessZoneZero.exe"
+    client_path: ""                     # 选择 ZenlessZoneZero.exe
     display: { auto_switch_window: true, auto_width: 1920, auto_height: 1080 }
     targets:
       - { category: "实战模拟室", mission_type: "迅雷与裂爪", mission_name: "谶羽之誓 荆棘玫瑰", runs: 4, enabled: true }

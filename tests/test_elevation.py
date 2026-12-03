@@ -91,6 +91,20 @@ class ElevationTests(unittest.TestCase):
         self.assertEqual(self.run_elevated(), 0)
         self.assertEqual(self.seen["file"], str(self.python.resolve()))
 
+    def test_installed_runtime_is_reused_for_the_elevated_controller(self):
+        runtime = self.script.parent / '.runtime'
+        runtime.mkdir()
+        private = runtime / 'pythonw.exe'
+        private.write_bytes(b'fixture only')
+        (runtime / 'python.exe').write_bytes(b'fixture only')
+        self.assertEqual(self.run_elevated(), 17)
+        self.assertEqual(self.seen['file'], str(private.resolve()))
+
+    def test_damaged_private_runtime_does_not_ask_for_uac_with_other_python(self):
+        (self.script.parent / '.runtime').mkdir()
+        self.assertEqual(self.run_elevated(), 3)
+        self.shell.ShellExecuteExW.assert_not_called()
+
     def test_missing_controller_does_not_ask_for_uac(self):
         self.script.unlink()
         self.assertEqual(self.run_elevated(), 3)

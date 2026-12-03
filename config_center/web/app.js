@@ -685,7 +685,7 @@
 
   function refreshFoot() {
     getJSON('/summary').then(function (s) {
-      $('#footState').textContent = '每天 ' + (s.daily_time || '--:--') + ' 自动运行';
+      $('#footState').textContent = s.schedule_enabled ? ('每天 ' + (s.daily_time || '--:--') + ' 自动运行') : '定时尚未启用';
       if (s.task && s.task.next) $('#footState').title = '下次运行：' + s.task.next;
       runningBanner(S.page, s.running || []);
     }).catch(function () {
@@ -781,6 +781,9 @@
   }
 
   function go(page) {
+    document.body.classList.remove('menu-open');
+    if ($('#btnMenu')) $('#btnMenu').setAttribute('aria-expanded', 'false');
+    if ($('#menuShade')) $('#menuShade').hidden = true;
     S.page = page;
     if (location.hash !== '#/' + page) {
       try { history.replaceState(null, '', '#/' + page); } catch (e) { location.hash = '#/' + page; }
@@ -892,78 +895,150 @@
   }
 
   /* ------------------------------------------------------------------ 开始使用 */
+  function toolReadiness(tool) {
+    return tool.readiness || { ready: !!tool.installed, state: tool.installed ? 'ready' : 'missing',
+      message: tool.installed ? '可以使用' : '尚未安装' };
+  }
+
+  async function prepareSelectedTools(btn) {
+    btn.disabled = true;
+    try {
+      await saveAll();
+      if (S.pending.size) { toast('有设置未保存成功，请先处理提示再安装', 'err'); return; }
+      var setup = await getJSON('/setup');
+      var needed = (setup.requirements || []).filter(function (x) { return !x.readiness.ready; })
+        .map(function (x) { return x.key; });
+      if (!needed.length) {
+        toast((setup.requirements || []).length ? '所需工具已经就绪' : '请先选择至少一个游戏', 'ok');
+        return;
+      }
+      var result = await postJSON('/tools/install', { keys: needed });
+      if (fail(result)) return;
+      toast(result.msg || '开始准备所需工具，可以在这里查看进度', 'ok');
+      await render();
+    } catch (error) { toast(String(error.message || error), 'err'); }
+    finally { btn.disabled = false; }
+  }
+
   async function pageSetup(v) {
     clear(v);
     var st = await getJSON('/setup');
-    var PAGE_OF = { tools: 'tools', schedule: 'schedule', accounts: 'accounts',
-      genshin: 'genshin', starrail: 'starrail', zzz: 'zzz' };
-
-    var head = card('欢迎：一次装好，之后每天自动跑',
-      '这个配置中心管三个游戏：原神（BetterGI）、崩坏：星穹铁道（三月七助手）、绝区零（OneDragon）。' +
-      '你只玩其中几个也完全可以 —— 先把「只玩哪几个游戏」定下来，其余按下面清单走。');
-    var stat = el('div', 'stats');
-    function st1(k, val, note) {
-      var b = el('div', 'stat');
-      b.appendChild(el('div', 'k', k));
-      b.appendChild(el('div', 'v', val));
-      if (note) b.appendChild(el('div', 'n', note));
-      stat.appendChild(b);
-    }
-    st1('每天跑的时间', st.daily_time || '（还没设）', '像上闹钟一样选几点几分');
-    st1('清单进度', String(st.total) + ' 步', st.ready ? '都做完了' : '还差 ' + st.total + ' 步');
-    st1('当前时间', (st.now || '').slice(11), (st.now || '').slice(0, 10));
-    var enabledCnt = (st.games || []).filter(function (g) { return g.enabled; }).length;
-    st1('要跑的游戏', enabledCnt + ' 个', enabledCnt === 0 ? '一个都没开，不会自动跑' : '关掉的不会跑');
-    head.appendChild(stat);
+    $('#footState').textContent = st.schedule_enabled ? ('每天 ' + st.daily_time + ' 自动运行') : '首次配置 · 定时未启用';
+    var head = el('section', 'setup-hero');
+    head.appendChild(el('div', 'setup-eyebrow', 'HOYO DAILY / FIRST STEPS'));
+    head.appendChild(el('h2', '', st.first_run ? '从这里开始，把每日交给日程。' : '检查配置，随时调整你的每日。'));
+    head.appendChild(el('p', '', '选游戏、装工具、完成一次设置。应用会准备运行环境，你无需安装 Python 或输入命令。'));
+    var route = el('div', 'setup-route');
+    ['01 选择游戏', '02 准备工具', '03 登录与日程'].forEach(function (text) {
+      route.appendChild(el('span', '', text));
+    });
+    head.appendChild(route);
     v.appendChild(head);
 
-    var gc = card('我玩哪几个游戏', '关掉的那个就不会被自动跑，也不影响剩下的。三个都关就等于不跑，' +
-      '这时候「帮我下载它的工具」也别做。');
-    var g3 = el('div', 'grid g3');
-    st.games.forEach(function (g) {
-      var box = el('div', 'stat');
-      var h = el('div', 'row');
-      h.appendChild(el('div', 'row-label', g.name));
-      h.appendChild(switchBox('ours', 'games.' + g.key + '.enabled', g.enabled));
-      box.appendChild(h);
-      var l1 = el('div', 'mt8');
-      l1.appendChild(badge(g.installed ? g.tool_label + ' 已装' : g.tool_label + ' 未装', g.installed ? 'ok' : 'warn'));
-      box.appendChild(l1);
-      box.appendChild(el('div', 'hint mt8', g.has_path ? ('游戏路径：' + g.path) : '游戏路径还没填/不存在'));
-      g3.appendChild(box);
+    var gc = card('01 · 我玩哪些游戏', '关掉的游戏不会自动运行。选择和路径会一起保存，不会开启自动密码登录。');
+    var grid = el('div', 'grid g3');
+    st.games.forEach(function (game) {
+      var box = el('div', 'setup-game');
+      var row = el('div', 'row');
+      row.appendChild(el('div', 'row-label', game.name));
+      row.appendChild(switchBox('ours', 'games.' + game.key + '.enabled', game.enabled));
+      box.appendChild(row);
+      var label = el('label', 'hint mt8', '游戏本体程序');
+      var control = el('div', 'setup-path');
+      var input = el('input');
+      input.type = 'text';
+      input.value = pv('ours', 'games.' + game.key + '.client_path', game.path || '');
+      input.placeholder = '选择已经安装的游戏';
+      input.setAttribute('aria-label', game.name + '游戏路径');
+      input.oninput = function () { setPending('ours', 'games.' + game.key + '.client_path', input.value); };
+      var browse = el('button', 'btn sm', '浏览…');
+      browse.type = 'button';
+      browse.onclick = async function () {
+        browse.disabled = true;
+        try {
+          var selected = await postJSON('/setup/browse', { game: game.key });
+          if (fail(selected) || !selected.path) return;
+          input.value = selected.path;
+          setPending('ours', 'games.' + game.key + '.client_path', selected.path);
+        } catch (error) { toast(String(error.message || error), 'err'); }
+        finally { browse.disabled = false; }
+      };
+      control.appendChild(input);
+      control.appendChild(browse);
+      box.appendChild(label);
+      box.appendChild(control);
+      box.appendChild(el('div', 'hint mt8', game.has_path ? '已找到游戏程序' : '请选择游戏本体，不是启动器'));
+      grid.appendChild(box);
     });
-    gc.appendChild(g3);
+    gc.appendChild(grid);
+    gc.appendChild(buttons([{ text: '保存游戏选择与路径', kind: 'primary', onClick: saveAll }]));
     v.appendChild(gc);
 
-    var lc = card('还差哪些步骤', '做完一项就自动打勾（除了手动跑一次那项，要真的跑成功才算）。');
-    st.steps.forEach(function (s, i) {
-      var row = el('div', 'row');
-      var main = el('div', 'row-main');
-      var lab = el('div', 'row-label steplab');
-      lab.appendChild(el('span', 'onum', String(i + 1)));
-      lab.appendChild(el('span', null, ' ' + s.title));
-      main.appendChild(lab);
-      main.appendChild(el('div', 'row-help', s.hint || ''));
+    var tools = card('02 · 准备所需工具', '从上游官方发布包下载安装，并检查运行环境和识别模型。首次下载较大，完成前可以留在此页查看进度。');
+    (st.requirements || []).forEach(function (item) {
+      var row = el('div', 'grow-row');
+      var main = el('div', 'grow-main');
+      main.appendChild(el('div', 'grow-title', item.label));
+      main.appendChild(el('div', 'grow-help', item.readiness.message || '等待检查'));
+      (item.readiness.warnings || []).forEach(function (text) { main.appendChild(el('div', 'grow-help', text)); });
       row.appendChild(main);
-      var ctl = el('div', 'row-ctl');
-      ctl.appendChild(badge(s.done ? '已完成' : '待做', s.done ? 'ok' : 'warn'));
-      var b = el('button', 'btn sm', '去处理');
-      b.type = 'button';
-      b.onclick = function () { go(PAGE_OF[s.page] || s.page); };
-      ctl.appendChild(b);
-      row.appendChild(ctl);
-      lc.appendChild(row);
+      row.appendChild(badge(item.readiness.ready ? '已就绪' : '待准备', item.readiness.ready ? 'ok' : 'warn'));
+      tools.appendChild(row);
     });
-    v.appendChild(lc);
+    tools.appendChild(hint('原神和星铁的会话识别也会用到一条龙识别组件，应用会一起准备；不需要开启绝区零任务。'));
+    var actions = el('div', 'btnrow mt12');
+    var prepare = el('button', 'btn primary', '保存选择并准备所需工具');
+    prepare.type = 'button';
+    prepare.disabled = !!st.install_state.running;
+    prepare.onclick = function () { prepareSelectedTools(prepare); };
+    actions.appendChild(prepare);
+    var refresh = el('button', 'btn ghost', '重新检查');
+    refresh.type = 'button';
+    refresh.onclick = function () { render(); };
+    actions.appendChild(refresh);
+    tools.appendChild(actions);
+    var state = el('div', 'hint mt12');
+    state.id = 'toolState';
+    state.setAttribute('aria-live', 'polite');
+    tools.appendChild(state);
+    v.appendChild(tools);
+    updateToolState(st.install_state);
+    if (st.install_state.running) {
+      S.toolsTimer = setInterval(async function () {
+        try {
+          var current = await getJSON('/tools');
+          updateToolState(current.state);
+          if (!current.state.running) { clearInterval(S.toolsTimer); S.toolsTimer = null; if (S.page === 'setup') render(); }
+        } catch (error) { /* A transient poll failure leaves the install running. */ }
+      }, 2000);
+    }
 
-    var nc = card('第一次跑之前，必须知道的几件事');
-    ['· 每天到点由 Windows 计划任务启动（任务名 HoYoDaily），跑完自动关游戏、把屏幕模式恢复成你自己玩的设置。',
-      '· 首次登录请使用游戏官方界面。密码登录辅助默认关闭；遇到验证码、密码错误或风险提示后应手动处理，程序不会反复提交密码。',
-      '· BetterGI 官方就是需要管理员权限的，第一次跑之前留意一下有没有 UAC 弹窗没点。',
-      '· 想先验一个游戏：去「定时与运行」点「只跑原神 / 只跑崩铁 / 只跑绝区零」，比等第二天早上快。'
-    ].forEach(function (line) { nc.appendChild(hint(line)); });
-    v.appendChild(nc);
-
+    var finish = card('03 · 登录一次，再安排日程', '先在官方游戏里完成首次登录和安全验证，然后在上游工具里选好队伍与每日任务。');
+    st.games.filter(function (game) { return game.enabled; }).forEach(function (game) {
+      var row = el('div', 'grow-row');
+      var main = el('div', 'grow-main');
+      main.appendChild(el('div', 'grow-title', game.name));
+      main.appendChild(el('div', 'grow-help', game.has_path ? '游戏路径已保存；先完成官方登录和上游初始化' : '先在上面选择并保存游戏路径'));
+      row.appendChild(main);
+      var launch = el('button', 'btn sm', '打开 ' + game.tool_label);
+      launch.type = 'button';
+      launch.disabled = !toolReadiness(game).ready;
+      launch.onclick = function () { launchTool(game.tool); };
+      row.appendChild(launch);
+      finish.appendChild(row);
+    });
+    finish.appendChild(hint(st.schedule_enabled ? '每日定时已启用：' + st.daily_time : '每日定时尚未启用。安装和保存路径不会自动启动游戏。'));
+    finish.appendChild(buttons([
+      { text: '去试跑与设置定时', kind: 'primary', onClick: function () { go('schedule'); } },
+      { text: '完成引导，稍后试跑', onClick: async function () {
+        await saveAll();
+        if (S.pending.size) return;
+        var result = await postJSON('/setup/finish', {});
+        if (fail(result)) return;
+        toast(result.msg, 'ok'); go('overview');
+      } }
+    ]));
+    v.appendChild(finish);
   }
 
   /* ------------------------------------------------------------------ 总览 */
@@ -991,7 +1066,7 @@
     var s = await getJSON('/summary');
     S.summary = s;
     loginNotice(v, s);
-    $('#footState').textContent = '每天 ' + (s.daily_time || '--:--') + ' 自动运行';
+    $('#footState').textContent = s.schedule_enabled ? ('每天 ' + (s.daily_time || '--:--') + ' 自动运行') : '定时尚未启用';
 
     var st = card('运行状态');
     var stats = el('div', 'stats');
@@ -2104,11 +2179,12 @@
     c.appendChild(upBar);
     var g3 = el('div', 'grid g3 mt12');
     t.tools.forEach(function (x) {
+      var readiness = toolReadiness(x);
       var box = el('div', 'stat');
       box.appendChild(el('div', 'k', x.game + ' · ' + x.label));
       var ur = up[x.key] || {};
       var line = el('div', 'mt8');
-      line.appendChild(badge(x.installed ? '已安装' : '未安装', x.installed ? 'ok' : 'warn'));
+      line.appendChild(badge(readiness.ready ? '已就绪' : (x.installed ? '待完成环境' : '未安装'), readiness.ready ? 'ok' : 'warn'));
       if (ur.has_update === true) line.appendChild(badge(' 有新版 ' + (ur.latest || ''), 'warn'));
       else if (ur.has_update === false) line.appendChild(badge(' 已是最新', 'dim'));
       else if (ur.error) line.appendChild(badge(' 版本查不到', 'dim'));
@@ -2117,14 +2193,17 @@
       vline.textContent = '已装 ' + (ur.installed || x.version || '未记录') +
         ' · 最新 ' + (ur.latest || x.latest || '—');
       box.appendChild(vline);
+      if (readiness.message) box.appendChild(el('div', 'hint mt8', readiness.message));
+      (readiness.warnings || []).forEach(function (text) { box.appendChild(el('div', 'hint mt8', text)); });
       box.appendChild(el('div', 'n mono', x.path));
       var b = el('div', 'btnrow mt8');
-      var ib = el('button', 'btn sm', x.installed ? (ur.has_update ? '更新到最新' : '重新下载') : '下载安装');
+      var ib = el('button', 'btn sm', !readiness.ready && x.installed ? '修复运行环境' : (x.installed ? (ur.has_update ? '更新到最新' : '重新下载') : '下载安装'));
       ib.type = 'button';
       ib.onclick = function () { installTool(x.key, ib); };
       b.appendChild(ib);
       var lb = el('button', 'btn sm ghost', '单独启动');
       lb.type = 'button';
+      lb.disabled = !readiness.ready;
       lb.onclick = function () { launchTool(x.key); };
       b.appendChild(lb);
       box.appendChild(b);
@@ -2708,8 +2787,16 @@
   /* ------------------------------------------------------------------ 启动 */
   var BOOT_PAGE = pageFromHash();
 
-  function boot() {
+  async function boot() {
     buildNav();
+    function setMenu(open) {
+      document.body.classList.toggle('menu-open', open);
+      $('#btnMenu').setAttribute('aria-expanded', String(open));
+      $('#menuShade').hidden = !open;
+    }
+    $('#btnMenu').onclick = function () { setMenu(!document.body.classList.contains('menu-open')); };
+    $('#btnCloseMenu').onclick = function () { setMenu(false); };
+    $('#menuShade').onclick = function () { setMenu(false); };
     if (BOOT_PAGE) S.page = BOOT_PAGE;
     window.addEventListener('hashchange', function () {
       var p = pageFromHash();
@@ -2756,6 +2843,10 @@
         e.returnValue = '';
       }
     });
+    if (!BOOT_PAGE) {
+      try { var setup = await getJSON('/setup'); if (setup.first_run) S.page = 'setup'; }
+      catch (error) { /* render() presents the normal connection error. */ }
+    }
     render();
   }
 

@@ -57,7 +57,8 @@ def _ocr_install_dir() -> Path:
 
 def _resolve_ocr_python(root=None) -> Path:
     root = Path(root) if root is not None else _ocr_install_dir()
-    candidates = [root / name / "Scripts" / "python.exe" for name in (".venv", ".env", "venv")]
+    candidates = [root / ".hoyo-runtime" / "python" / "python.exe"]
+    candidates += [root / name / "Scripts" / "python.exe" for name in (".venv", ".env", "venv")]
     candidates += [root / ".env" / "python" / "python.exe",
                    root / ".env" / "python.exe", root / "python" / "python.exe"]
     return next((path for path in candidates if path.is_file()), candidates[0])

@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import subprocess
 import sys
+from app_runtime import RuntimeUnavailable, resolve_python
 
 
 log = logging.getLogger("auto_daily")
@@ -65,10 +66,8 @@ def _native_apis():
     return shell, kernel
 
 
-def _python_for_relaunch() -> Path:
-    current = Path(sys.executable).resolve()
-    windowless = current.with_name("pythonw.exe")
-    return windowless if windowless.is_file() else current
+def _python_for_relaunch(base=None) -> Path:
+    return resolve_python(windowless=True, base=base)
 
 
 def relaunch_elevated(script, args, cwd=None) -> int:
@@ -79,7 +78,11 @@ def relaunch_elevated(script, args, cwd=None) -> int:
     """
     script = Path(script).resolve()
     directory = Path(cwd).resolve() if cwd is not None else script.parent
-    interpreter = _python_for_relaunch()
+    try:
+        interpreter = _python_for_relaunch(script.parent)
+    except RuntimeUnavailable:
+        log.error("管理员重启失败：应用运行环境不完整，请重新安装或修复")
+        return FAILURE_CODE
     if not script.is_file() or not directory.is_dir() or not interpreter.is_file():
         log.error("管理员重启失败：程序、解释器或工作目录不存在")
         return FAILURE_CODE

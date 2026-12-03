@@ -8,7 +8,9 @@ if not exist "src\zzz_od\gui\app.py" (
   exit /b 1
 )
 set "PYTHONPATH=%CD%\src"
-if exist ".venv\Scripts\pythonw.exe" (
+if exist ".hoyo-runtime\python\pythonw.exe" (
+  start "" ".hoyo-runtime\python\pythonw.exe" "src\zzz_od\gui\app.py"
+) else if exist ".venv\Scripts\pythonw.exe" (
   start "" ".venv\Scripts\pythonw.exe" "src\zzz_od\gui\app.py"
 ) else if exist ".env\python\pythonw.exe" (
   start "" ".env\python\pythonw.exe" "src\zzz_od\gui\app.py"

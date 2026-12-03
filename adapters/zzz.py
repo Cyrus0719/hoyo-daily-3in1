@@ -42,7 +42,8 @@ INSTANCE = "1"
 
 def _runtime_python():
     """Accept current upstream venvs and older self-contained runtime bundles."""
-    candidates = (PY, ONE_DRAGON_DIR / ".venv" / "Scripts" / "python.exe",
+    candidates = (ONE_DRAGON_DIR / ".hoyo-runtime" / "python" / "python.exe",
+                  PY, ONE_DRAGON_DIR / ".venv" / "Scripts" / "python.exe",
                   ONE_DRAGON_DIR / ".env" / "venv" / "Scripts" / "python.exe",
                   ONE_DRAGON_DIR / ".env" / "python" / "python.exe")
     return next((p for p in candidates if p.is_file()), PY)

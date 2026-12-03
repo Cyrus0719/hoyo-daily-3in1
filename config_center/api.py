@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """配置中心 · HTTP 接口层（前端在 web/ 目录，纯静态，无需构建）。"""
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -37,6 +38,11 @@ LOG_SOURCES = {
 
 JOB = {"running": False, "mode": "", "started": "", "code": None, "msg": "", "since": 0.0}
 JOB_LOCK = threading.Lock()
+
+
+def instance_identity():
+    return {"application": "hoyo-daily-3in1", "instance_id": hashlib.sha256(
+        str(BASE.resolve()).casefold().encode("utf-8")).hexdigest()[:20]}
 
 
 # --------------------------------------------------------------------------- 小工具
@@ -150,10 +156,12 @@ def summary():
             "auto_login": bool(login.get("enabled")) and g.get("auto_login", True) is True,
         })
     return {
+        **instance_identity(),
         "now": time.strftime("%Y-%m-%d %H:%M:%S"),
         "weekday": "周" + "一二三四五六日"[max(0, min(6, time.localtime().tm_wday))],
         "task": info,
         "daily_time": sched_cfg.get("daily_time", ""),
+        "schedule_enabled": sched_cfg.get("enabled", False) is True,
         "run_order": sched_cfg.get("run_order", GAME_KEYS),
         "games": games,
         "tools": tools,
@@ -281,41 +289,60 @@ def setup_state():
     acc = _doc("accounts")
     st = tm.status()
     installed = st.get("installed") or {}
+    readiness = st.get("readiness") or {}
     login = login_state()
+    import first_use
 
     games = []
     for key, name in GAMES:
         g = games_cfg.get(key) or {}
         path = str(g.get("client_path") or "")
-        if key == "starrail" and m7a.get("game_path"):
+        if not path and key == "starrail" and m7a.get("game_path"):
             path = str(m7a.get("game_path"))
-        if key == "zzz" and od_acc.get("game_path"):
+        if not path and key == "zzz" and od_acc.get("game_path"):
             path = str(od_acc.get("game_path"))
         a = acc.get(key) or {}
         tk = _TOOL_OF_GAME[key]
+        try:
+            first_use.validate_game_path(key, path)
+            has_path = True
+        except ValueError:
+            has_path = False
+        tool_state = readiness.get(tk) or {"ready": bool(installed.get(tk)),
+                                         "state": "ready" if installed.get(tk) else "missing"}
         games.append({
             "key": key, "name": name,
             "enabled": bool(g.get("enabled", True)),
             "tool": tk, "tool_label": TOOL_LABELS[tk][0],
             "installed": bool(installed.get(tk)),
-            "path": path, "has_path": bool(path) and Path(path).exists(),
+            "readiness": tool_state,
+            "path": path, "has_path": has_path,
             "has_account": bool(a.get("account")) and bool(a.get("password")),
             "auto_login": bool(login.get("enabled")) and g.get("auto_login", True) is True,
         })
 
+    required = list(dict.fromkeys(g["tool"] for g in games if g["enabled"]))
+    if any(g["enabled"] and g["key"] in ("genshin", "starrail") for g in games) and "onedragon" not in required:
+        required.append("onedragon")
+    requirements = []
+    for key in required:
+        state = readiness.get(key) or {"ready": bool(installed.get(key)), "state": "ready" if installed.get(key) else "missing",
+                                       "message": "工具尚未安装" if not installed.get(key) else "已安装"}
+        requirements.append({"key": key, "label": TOOL_LABELS[key][0], "readiness": state})
     steps = []
+    for requirement in requirements:
+        if not requirement["readiness"].get("ready"):
+            steps.append({"id": "install_" + requirement["key"], "page": "tools", "done": False,
+                          "title": "准备 " + requirement["label"],
+                          "hint": requirement["readiness"].get("message") or "安装程序并检查运行环境"})
     for gm in games:
         if not gm["enabled"]:
             continue
-        if not gm["installed"]:
-            steps.append({"id": "install_" + gm["tool"], "page": "tools", "done": False,
-                          "title": "下载安装 %s（%s）" % (gm["tool_label"], gm["name"]),
-                          "hint": "到「工具」页点「下载安装」；下载源可在同一页切换/测速。"})
-        elif not gm["has_path"]:
+        if not gm["has_path"]:
             steps.append({"id": "path_" + gm["key"], "page": gm["key"], "done": False,
                           "title": "填 %s 的游戏路径" % gm["name"],
                           "hint": "在「%s」页顶部，填到 xxx.exe；程序靠它启动游戏、判断有没有开着。" % gm["name"]})
-    if not (sched.get("daily_time") or ""):
+    if not sched.get("enabled", False):
         steps.append({"id": "time", "page": "schedule", "done": False,
                       "title": "定个每天自动跑的时间",
                       "hint": "到「定时与运行」页挑几点几分，保存后会自动改进 Windows 计划任务。"})
@@ -327,9 +354,24 @@ def setup_state():
                   "hint": "到「定时与运行」页点「只跑原神」之类，单独验一个游戏，比等第二天早上快。"
                           + ("（已成功跑过：%s）" % "、".join(ran_ok) if ran_ok else "")})
     done_n = sum(1 for s in steps if s["done"])
-    return {"games": games, "steps": steps, "ready": done_n == len(steps),
+    configured = bool(on_games) and all(g["has_path"] for g in games if g["enabled"]) and all(
+        item["readiness"].get("ready") for item in requirements)
+    return {"games": games, "steps": steps, "ready": configured,
+            "first_run": first_use.is_first_use(BASE), "requirements": requirements,
+            "tools_ready": bool(required) and all(item["readiness"].get("ready") for item in requirements),
+            "schedule_enabled": sched.get("enabled", False) is True,
+            "runtime_bundled": (BASE / ".runtime" / "python.exe").is_file(),
+            "install_state": st,
             "done": done_n, "total": len(steps),
             "daily_time": sched.get("daily_time", ""), "now": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def setup_finish():
+    import first_use
+    if not setup_state()["ready"]:
+        raise ValueError("请先选好游戏、准备所需工具并填写正确的游戏路径")
+    first_use.finish(BASE)
+    return {"ok": True, "msg": "首次配置已保存；可以先单独试跑，再启用每日定时"}
 
 
 # --------------------------------------------------------------------------- 账号
@@ -452,13 +494,13 @@ def set_schedule(payload):
     h, m = [int(x) for x in hhmm.split(":")]
     if h > 23 or m > 59:
         raise ValueError("时间超出范围")
-    R.save_ops("ours", [{"op": "set", "path": "scheduler.daily_time", "value": hhmm}],
-               note="每日运行时间")
     ok, msg = task_sched.register_task(hhmm)
-    return {"ok": True, "task_synced": ok,
-            "msg": "已同步 Windows 计划任务" if ok else
-                   ("配置已保存，但计划任务同步失败（需要管理员权限）：" + msg[:160] +
-                    " —— 下次自动运行时程序会自己再同步一次")}
+    if not ok:
+        return {"ok": False, "task_synced": False, "error": msg[:200]}
+    R.save_ops("ours", [{"op": "set", "path": "scheduler.daily_time", "value": hhmm},
+                        {"op": "set", "path": "scheduler.enabled", "value": True}],
+               note="启用每日定时")
+    return {"ok": True, "task_synced": True, "msg": "已启用每日 " + hhmm + " 的 Windows 计划任务"}
 
 
 # --------------------------------------------------------------------------- 运行
@@ -470,35 +512,19 @@ def run_now(payload):
     reason = login_helper.automation_block_reason("" if mode == "all" else mode)
     if (LOG_DIR / "PAUSED").is_file() or reason:
         return {"ok": False, "error": reason or "自动运行已暂停，请先在账号与登录页查看处理说明"}
+    from app_runtime import RuntimeUnavailable, script_command
+    try:
+        command = script_command("auto_daily.py", [mode], base=BASE)
+    except RuntimeUnavailable as error:
+        return {"ok": False, "error": str(error)}
     with JOB_LOCK:
         if JOB["running"]:
             return {"ok": False, "msg": "已经有一次运行在进行中"}
         JOB.update({"running": True, "mode": mode, "code": None, "msg": "",
                     "started": time.strftime("%H:%M:%S"), "since": time.time()})
-    if mode == "all":
-        try:
-            r = subprocess.run(["schtasks", "/Run", "/TN", task_sched.TASK_NAME],
-                               capture_output=True, text=True, timeout=15,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except Exception as e:
-            with JOB_LOCK:
-                JOB.update({"running": False, "code": -1, "msg": "启动失败: %s" % type(e).__name__})
-            return {"ok": False, "error": JOB["msg"]}
-        ok = r.returncode == 0
-        with JOB_LOCK:
-            JOB.update({"running": False, "code": r.returncode,
-                        "msg": "已向计划任务提交启动请求；是否完成请查看最新运行结果与总控日志" if ok else
-                               ("启动失败: " + (r.stdout or r.stderr or "").strip()[:200])})
-        return {"ok": ok, "msg": JOB["msg"]}
-    if mode not in GAME_KEYS:
-        with JOB_LOCK:
-            JOB["running"] = False
-        raise ValueError("未知的游戏: %s" % mode)
-
     def _worker():
         try:
-            exe = str(BASE / ".venv" / "Scripts" / "python.exe")
-            proc = subprocess.Popen([exe, str(BASE / "auto_daily.py"), mode], cwd=str(BASE),
+            proc = subprocess.Popen(command, cwd=str(BASE),
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             code = proc.wait()
@@ -510,8 +536,7 @@ def run_now(payload):
                 JOB.update({"running": False, "code": -1, "msg": "启动失败: %s" % e})
 
     threading.Thread(target=_worker, daemon=True).start()
-    return {"ok": True, "msg": "已启动 %s，进度看『日志』页；若配置中心不是以管理员身份运行，"
-                               "BetterGI 会弹一次 UAC 提权" % mode}
+    return {"ok": True, "msg": "已启动 %s，进度看『日志』页；权限不足时总控会请求一次管理员授权" % mode}
 
 
 # --------------------------------------------------------------------------- 工具
@@ -545,20 +570,23 @@ def tools_get():
                      "version": u.get("installed") or "",
                      "latest": u.get("latest") or "",
                      "has_update": u.get("has_update"),
-                     "check_error": u.get("error") or ""})
+                     "check_error": u.get("error") or "",
+                     "readiness": (st.get("readiness") or {}).get(key) or tm.readiness(key)})
     return {"tools": rows, "state": st}
 
 
 def tools_install(payload):
-    key = str(payload.get("key") or "")
-    if key not in tm.TOOLS:
-        raise ValueError("未知工具: %s" % key)
+    keys = payload.get("keys") if "keys" in payload else [payload.get("key")]
+    if (not isinstance(keys, list) or not keys or len(keys) > len(tm.TOOLS)
+            or any(not isinstance(key, str) or key not in tm.TOOLS for key in keys)):
+        raise ValueError("请选择有效的上游工具")
+    keys = list(dict.fromkeys(keys))
     _RUN_CACHE["ts"] = 0
-    if _running_procs() or tm.tool_running(key):
+    if _running_procs() or any(tm.tool_running(key) for key in keys):
         return {"ok": False, "error": "请先退出游戏和上游工具，再下载安装更新，以免覆盖正在使用的配置"}
-    if not tm.start_install([key]):
+    if not tm.start_install(keys):
         return {"ok": False, "msg": "已有下载任务在进行: %s" % tm.STATE.get("phase")}
-    return {"ok": True, "msg": "已开始下载 %s" % key}
+    return {"ok": True, "msg": "已开始准备：%s；运行环境会在下载后自动检查" % "、".join(TOOL_LABELS[key][0] for key in keys)}
 
 
 def tools_launch(payload):
@@ -566,15 +594,16 @@ def tools_launch(payload):
     meta = tm.TOOLS.get(key)
     if not meta:
         raise ValueError("未知工具: %s" % key)
+    state = tm.readiness(key)
+    if not state["ready"]:
+        return {"ok": False, "error": state["message"] + "；请先点击准备/修复工具", "readiness": state}
     exe_rel = meta.get("exe")
     if key == "onedragon":
         tool = BASE / meta["target"]
         script = tool / "src" / "zzz_od" / "gui" / "app.py"
         if not script.is_file():
             return {"ok": False, "error": "还没安装完整的 OneDragon，请先下载或更新"}
-        interpreters = [tool / ".venv" / "Scripts" / "pythonw.exe", tool / ".venv" / "Scripts" / "python.exe",
-                        tool / ".env" / "python" / "pythonw.exe", tool / ".env" / "python" / "python.exe"]
-        interpreter = next((p for p in interpreters if p.is_file()), None)
+        interpreter = tm.onedragon_python(tool, windowless=True)
         if interpreter is None:
             return {"ok": False, "error": "未找到 OneDragon 运行时，请用上游安装器完成运行时安装后重试"}
         env = os.environ.copy()
@@ -771,6 +800,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(e, 500, traceback.format_exc(limit=4))
 
     def _api_get(self, path, qs):
+        if path == "/api/instance":
+            return self._json(instance_identity())
         if path == "/api/summary":
             return self._json(summary())
         if path == "/api/files":
@@ -839,6 +870,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "msg": "已恢复"})
             if path == "/api/schedule":
                 return self._json(set_schedule(body))
+            if path == "/api/setup/browse":
+                import first_use
+                return self._json({"ok": True, "path": first_use.browse_game(str(body.get("game") or ""))})
+            if path == "/api/setup/finish":
+                return self._json(setup_finish())
             if path == "/api/run":
                 return self._json(run_now(body))
             if path == "/api/tools/install":
@@ -893,9 +929,9 @@ def _is_ours(port: int) -> bool:
     """8900 上跑的是不是我们自己（重复点桌面快捷方式时不该再起一个）。"""
     import urllib.request
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/summary" % port, timeout=1.5) as r:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/instance" % port, timeout=1.5) as r:
             data = json.loads(r.read().decode("utf-8"))
-        return "daily_time" in data
+        return data == instance_identity()
     except Exception:  # noqa: BLE001
         return False
 
@@ -908,6 +944,8 @@ def _open_browser(url: str) -> None:
 
 
 def main(argv=None):
+    import first_use
+    first_use.ensure_defaults(BASE)
     argv = list(sys.argv[1:] if argv is None else argv)
     no_browser = "--no-browser" in argv
     candidates = [DEFAULT_PORT]
