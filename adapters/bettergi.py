@@ -698,36 +698,32 @@ class BetterGIAdapter:
         _HEAL_ADDED = []
         _LOGIN_CACHE_BROKEN = False
         self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
-        if login_helper is not None:
-            reason = login_helper.automation_block_reason("genshin")
-            if reason:
-                raise RuntimeError(reason)
         if not self.targets:
             self.finished = True
             return
+        if login_helper is None:
+            raise RuntimeError("原神会话检查不可用，已停止运行，避免引擎反复启动或切换账号")
+        reason = login_helper.automation_block_reason("genshin")
+        if reason:
+            raise RuntimeError(reason)
         kill_bettergi_if_running()   # 保证单实例（startOneDragon 参数走激活流程）
-        if (login_helper is not None and self.cfg.get("auto_login", True) is True
-                and login_helper.password_login_allowed("genshin")):
-            path = self.cfg.get("client_path") or ""
-            if not path:
-                raise ValueError("原神自动登录需要配置游戏路径")
-            self._guard = win_guard.watch_async("genshin")
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("原神准备阶段已超过总运行时限")
-            ok, message = login_helper.ensure_session(
-                "genshin", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
-                timeout_s=remaining)
-            if not ok:
-                raise RuntimeError("原神自动登录未完成：%s" % message)
-            self._session_prepared = True
-            log.info("[BetterGI] %s；保留同一游戏实例交给引擎", message)
-        elif not kill_game_if_running(self.cfg.get("client_path", "")):
-            log.warning("[BetterGI] 游戏进程还开着，而且是刚启动的（拒绝强杀）；"
-                        "BetterGI 会接管这个已在运行的游戏，通常也能正常进世界")
-                                     # 先关游戏：让它自己从登录界面进游戏，
-                                     # 否则用户把游戏停在某个界面时 BetterGI 会一直等（实测 10/3-10/5 空等一小时）
-        # 自动登录准备成功后保留同一游戏实例。不会为了“补登”先关掉再重开。
+        path = self.cfg.get("client_path") or ""
+        if not path:
+            raise ValueError("原神会话准备需要配置游戏路径")
+        self._guard = win_guard.watch_async("genshin")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("原神准备阶段已超过总运行时限")
+        # Token reuse is independent of password entry. Even when automatic
+        # passwords are disabled, the engine only receives a confirmed world.
+        ok, message = login_helper.ensure_session(
+            "genshin", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
+            timeout_s=remaining)
+        if not ok:
+            raise RuntimeError("原神会话准备未完成：%s" % message)
+        self._session_prepared = True
+        log.info("[BetterGI] %s；保留同一游戏实例交给引擎", message)
+        # 会话准备成功后保留同一游戏实例，不关掉重开。
         _log_baseline()              # 记日志基线：只看本次新增的内容
         self._run_started_at = time.time()
         self._game_log_base = _game_log_size()   # 原神自己日志的基线（查本地快速登录缓存）
@@ -748,7 +744,9 @@ class BetterGIAdapter:
         #   只重试一次，避免无限循环。
         # 早退（< 3 分钟就自己收工）也算"值得重试"：2026-11-13 那两趟分别只活了 10 秒和 1.4 秒，
         #   日志里一个失败特征都没留下，_should_retry() 看不出来，于是只跑一趟就放弃了。
-        if self.failed and not self._session_prepared and not _LOGIN_CACHE_BROKEN and time.monotonic() < self._deadline and (_should_retry() or self._last_elapsed < 180):
+        if (self.failed and not self._session_prepared and not _LOGIN_CACHE_BROKEN
+                and not self._stop_if_blocked() and time.monotonic() < self._deadline
+                and (_should_retry() or self._last_elapsed < 180)):
             log.warning("[BetterGI] 第一趟没有跑完（耗时 %.0f 秒），准备重试一次"
                         "（先杀干净引擎和游戏，等它彻底退出，重置日志基线）", self._last_elapsed)
             kill_bettergi_if_running()
@@ -789,13 +787,22 @@ class BetterGIAdapter:
             self._login_stop.set()
         kill_bettergi_if_running()
 
+    def _stop_if_blocked(self) -> bool:
+        reason = (login_helper.automation_block_reason("genshin") if login_helper is not None
+                  else "原神会话检查不可用")
+        if not reason:
+            return False
+        self.failed = True
+        log.error("[BetterGI] %s；停止引擎，不重启或追加登录", reason)
+        self.stop()
+        return True
+
     def _finish_check(self) -> None:
         """引擎退出后的收尾判定：日志里有失败特征就把本次判为失败（不再是 ok=True）。
 
         2026-11-09 补：光看"失败特征"会漏判 —— 当天一条龙被取消、树脂 0 消耗，
         日志里一条旧特征都没有，于是被报成 ok=True。反过来验：整轮跑完必然会打
         完成标记『一条龙和配置组任务结束』，没有它 = 这轮根本没跑完。"""
-        global _LOGIN_CACHE_BROKEN
         if _report_log_failures():
             self.failed = True
         # 顺手补全战斗脚本：日志里出现「脚本不认识的角色」时把通用连招写进去，
@@ -808,8 +815,8 @@ class BetterGIAdapter:
             log.error("[BetterGI] 本次日志里没有完成标记『%s』—— 整轮任务没有跑完"
                       "（多半是游戏/引擎中途退出或被取消）", COMPLETE_MARK)
             self.failed = True
-        # 原神自己的日志：本地「快速登录」账号列表解析失败 → 这一趟必然停在登录页，
-        # 重开游戏也没用，只能让用户手动登录一次（2026-11-13 那次事故的症状）。
+        # Managed SDK decode diagnostics can coexist with a successful native
+        # token login. They cannot override the engine's completion evidence.
         try:
             # 只在「这趟真的启动过游戏」时才看：Unity 每次启动会重写 output_log.txt，
             # 游戏没起来时文件里留的还是上一趟的内容，直接读会把旧账算到这次头上。
@@ -819,11 +826,8 @@ class BetterGIAdapter:
                 fresh = False
             game_new = _game_log_new(self._game_log_base) if fresh else ""
             if any(m in game_new for m in LOGIN_FAIL_MARKS):
-                _LOGIN_CACHE_BROKEN = True
-                self.failed = True
-                log.error("[BetterGI] 原神本地快速登录数据读取失败（游戏日志里有 failed to parse "
-                          "account list / Decode exception）—— 这一趟停在登录页，判定失败且不重试。"
-                          "请【手动打开一次原神并登录】（勾选记住我），之后自动化才能继续")
+                log.warning("[BetterGI] 游戏日志包含 SDK 本地解析提示；该提示不能单独证明登录失效，"
+                            "任务结果仍以本次引擎完成与失败记录为准")
         except Exception as e:
             log.warning("[BetterGI] 检查原神登录缓存失败: %s", e)
 
@@ -850,6 +854,8 @@ class BetterGIAdapter:
         last_size = _log_size()
         last_progress = time.time()
         while time.time() < end:
+            if self._stop_if_blocked():
+                return False
             running = _running()
             if running:
                 seen = True
@@ -861,6 +867,8 @@ class BetterGIAdapter:
                 return False
             if seen and _log_has_mark():
                 for _ in range(30):
+                    if self._stop_if_blocked():
+                        return False
                     time.sleep(2)
                     if not _running():
                         self._finish_check()

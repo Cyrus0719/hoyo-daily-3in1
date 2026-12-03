@@ -87,6 +87,7 @@ def main(argv=None):
     helper = None
     if allow_auto_login:
         import login_helper as helper
+        helper.start_sdk_observation("zzz")
         reason = helper.automation_block_reason("zzz")
         if reason:
             raise RuntimeError(reason)

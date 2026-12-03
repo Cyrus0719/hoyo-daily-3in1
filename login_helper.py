@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """登录兜底 —— 游戏掉登录时自动用【账号密码登录】（绝不走手机验证码）。
 
-为什么需要：米哈游三款游戏的登录态都在游戏本地，缓存一坏就得重新登录；
+为什么需要：已有会话失效时游戏会要求重新登录，原因可能涉及本地或服务端；
   BetterGI / 三月七 / OneDragon 只有 OneDragon 原生支持账号密码登录，
   另外两个只能我们自己在登录界面上"看"和"点"。
 
@@ -61,6 +61,12 @@ def _resolve_ocr_python(root=None) -> Path:
     candidates += [root / ".env" / "python" / "python.exe",
                    root / ".env" / "python.exe", root / "python" / "python.exe"]
     return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+def _ocr_ready() -> bool:
+    models = _ocr_install_dir() / "assets" / "models" / "onnx_ocr" / "ppocrv6"
+    return _resolve_ocr_python().is_file() and all(
+        (models / name).is_file() for name in ("det.onnx", "rec.onnx", "cls.onnx", "ppocrv6_dict.txt"))
 
 u = ctypes.windll.user32
 try:
@@ -146,6 +152,9 @@ SAFETY_FILE = BASE / "config" / "login_safety.json"
 PAUSE_FILE = BASE / "logs" / "PAUSED"
 LOGIN_COOLDOWN_S = 24 * 60 * 60
 _ATTEMPT_CONTEXT = threading.local()
+_SDK_OBSERVERS = {}
+_SDK_OBSERVERS_LOCK = threading.Lock()
+_SDK_RISK_SEEN = False
 _SAFETY_REASONS = {
     "risk": "检测到账号风险、登录频繁或要求修改密码，自动化已锁定；请先在官方游戏内手动处理。",
     "verification": "登录需要人工安全验证；请在官方游戏内手动处理。",
@@ -221,9 +230,60 @@ def _explicit_login_opt_in() -> bool:
     return isinstance(scheduler, dict) and scheduler.get("auto_login", False) is True
 
 
+def start_sdk_observation(game: str, *, reset: bool = True) -> None:
+    """Mark the log boundary before starting a game, including engine children."""
+    from sdk_session import SDK_LOGS, SdkLogCursor
+    if game not in SDK_LOGS:
+        return
+    with _SDK_OBSERVERS_LOCK:
+        if reset or game not in _SDK_OBSERVERS:
+            _SDK_OBSERVERS[game] = SdkLogCursor(SDK_LOGS[game])
+
+
+def _sdk_risk_detected(*, drain: bool = False) -> bool:
+    global _SDK_RISK_SEEN
+    if _SDK_RISK_SEEN:
+        return True
+    with _SDK_OBSERVERS_LOCK:
+        observers = list(_SDK_OBSERVERS.values())
+    for observer in observers:
+        for _ in range(64 if drain else 1):
+            if observer.poll_risk():
+                _SDK_RISK_SEEN = True
+                block_password_login("risk")
+                log.error("[login] 本次游戏 SDK 已明确返回账号安全风险（-3254），停止三游自动化；未追加密码提交")
+                return True
+            if not observer.pending_bytes:
+                break
+    return _SDK_RISK_SEEN
+
+
+class SdkRiskWatch(threading.Thread):
+    """Observe during blocking engine startup; UI actions also poll synchronously."""
+    def __init__(self):
+        super().__init__(name="sdk-risk-watch", daemon=True)
+        self._stop_evt = threading.Event()
+
+    def stop(self):
+        self._stop_evt.set()
+
+    def run(self):
+        while not self._stop_evt.wait(0.5):
+            if _sdk_risk_detected():
+                return
+
+
+def start_sdk_risk_watch():
+    watcher = SdkRiskWatch()
+    watcher.start()
+    return watcher
+
+
 def automation_block_reason(game: str = "") -> str:
     if PAUSE_FILE.exists():
         return "每日自动化已暂停；请先在配置中心查看暂停原因并手动处理。"
+    if _sdk_risk_detected():
+        return _SAFETY_REASONS["risk"]
     data = _read_safety()
     if data.get("blocked"):
         return _SAFETY_REASONS.get(data.get("reason"), _SAFETY_REASONS["risk"])
@@ -690,6 +750,8 @@ def _can_interact() -> bool:
     game = getattr(_ATTEMPT_CONTEXT, "game", "")
     if deadline is not None and _remaining(deadline) <= 0:
         return False
+    if game and getattr(_ATTEMPT_CONTEXT, "session_navigation", False):
+        return not automation_block_reason(game)
     return not game or password_login_allowed(game)
 
 
@@ -752,7 +814,8 @@ def _paste(text: str):
     """Paste only while the captured game owns the foreground, restoring clipboard."""
     import pyperclip
     import pyautogui
-    if not _can_interact() or not _CUR_HWND or int(u.GetForegroundWindow() or 0) != int(_CUR_HWND):
+    if (getattr(_ATTEMPT_CONTEXT, "session_navigation", False) or not _can_interact()
+            or not _CUR_HWND or int(u.GetForegroundWindow() or 0) != int(_CUR_HWND)):
         return False
     try:
         old = pyperclip.paste()
@@ -1082,11 +1145,11 @@ def _world_evidence(boxes, game: str) -> bool:
 
 def _open_session_menu(hwnd, game: str, deadline) -> bool:
     """One ESC may reveal a sparse world's menu; never confirm a quit dialog."""
-    if not password_login_allowed(game) or _remaining(deadline) <= 0:
+    if automation_block_reason(game) or _remaining(deadline) <= 0:
         return False
     if not _foreground(hwnd, force=True):
         return False
-    if not password_login_allowed(game) or int(u.GetForegroundWindow() or 0) != int(hwnd):
+    if automation_block_reason(game) or int(u.GetForegroundWindow() or 0) != int(hwnd):
         return False
     import pyautogui
     pyautogui.press("esc")
@@ -1606,6 +1669,7 @@ def try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
 
 def login_once(game: str, exe: str, tag: str = "", max_wait_s: int = 150):
     """Use the current game window once; never open or close a game here."""
+    start_sdk_observation(game, reset=False)
     if not password_login_allowed(game):
         return False, gate_msg(game)
     deadline = time.monotonic() + max_wait_s
@@ -1641,8 +1705,11 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
     Existing token login gets priority and consumes no password budget. There is
     no game close/relaunch, registry repair or separate after-run login here.
     """
-    if not password_login_allowed(game):
-        return False, gate_msg(game)
+    start_sdk_observation(game, reset=False)
+    if automation_block_reason(game):
+        return False, automation_block_reason(game)
+    if not _ocr_ready():
+        return False, "缺少会话识别运行环境或模型；请在工具中心安装/修复一条龙，或设置 HOYO_ONEDRAGON_DIR 指向完整安装"
     total = float(timeout_s) if timeout_s is not None else wait_window_s + login_wait_s
     if total <= 0:
         return False, "本款游戏总时限已用完"
@@ -1652,8 +1719,8 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
         command = list(launch_cmd or [])
         if not command:
             return False, "没有游戏启动命令"
-        if automation_block_reason(game) or not password_login_allowed(game):
-            return False, gate_msg(game)
+        if automation_block_reason(game):
+            return False, automation_block_reason(game)
         try:
             subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1673,8 +1740,8 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
     last_entry_click = -100.0
     try:
         while _remaining(deadline) > 0:
-            if not password_login_allowed(game):
-                return False, gate_msg(game)
+            if automation_block_reason(game):
+                return False, automation_block_reason(game)
             shot = SHOT_DIR / ("%s_session_probe.png" % game)
             if not _grab(hwnd, shot):
                 clean = world_clean = 0
@@ -1692,11 +1759,12 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             if clean >= 3 and button is not None and entry_clicks < 2 and time.monotonic() - last_entry_click >= 10:
                 # This is a confirmed authenticated title page, not a password
                 # form. These two bounded game-entry clicks never resubmit it.
-                if automation_block_reason(game) or not password_login_allowed(game):
-                    return False, gate_msg(game)
+                if automation_block_reason(game):
+                    return False, automation_block_reason(game)
                 rect = _client_rect(hwnd)
                 if rect:
                     _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = game, deadline
+                    _ATTEMPT_CONTEXT.session_navigation = True
                     try:
                         x, y = _center(button)
                         if _click_window(hwnd, rect[0] + x, rect[1] + y, label="进入游戏主界面"):
@@ -1704,6 +1772,7 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                             last_entry_click = time.monotonic()
                             clean = 0
                     finally:
+                        _ATTEMPT_CONTEXT.session_navigation = False
                         _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = "", None
             if (clean >= 3 and not world_clean and _session_evidence(boxes) == "uid"
                     and button is None and not _is_welcome(boxes) and not menu_probed):
@@ -1714,6 +1783,8 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                 if login_since is None:
                     login_since = time.monotonic()
                 if time.monotonic() - login_since >= 20:
+                    if not password_login_allowed(game):
+                        return False, "已有登录未能恢复；未启用自动密码登录，请在官方游戏内手动登录一次"
                     if login_tried:
                         return False, "登录表单再次出现，已停止（不会追加密码提交）"
                     account, password = get_account(game)
@@ -1896,9 +1967,7 @@ def watch(exe: str, game: str, stop_event: threading.Event = None,
 
 # ---- 登录态指纹：抓"到底是谁把记住的账号弄没了" --------------------------
 # 三款游戏的「记住我」都存在 HKCU\Software\miHoYo\<游戏> 的 MIHOYOSDK_ADL* 值里
-# （base64 密文）。每次运行前后各记一次指纹，就能回答那个吵了半个月的问题：
-#   · 两次之间（机器空转/关机重启期间）指纹变了 → 是系统/其他程序在改；
-#   · 指纹没变但仍然要登录        → 数据没丢，是服务器不认这个 token 了（风控/过期）。
+# （base64 密文）。指纹只用于定位变化时刻，不能证明写入者、内容有效性或失效原因。
 ADL_GAMES = {"genshin": "原神", "starrail": "崩坏：星穹铁道", "zzz": "绝区零"}
 ADL_LOG = Path(__file__).resolve().parent / "logs" / "adl_state.log"
 
@@ -1957,10 +2026,8 @@ def _login_grace(game: str) -> int:
     return 20 if _adl_len(game) > _ADL_SENTINEL_LEN else 6
 
 
-# 三款游戏共享的设备指纹（HKCU\Software\miHoYoSDK）。
-# 2026-11-24 复盘：那天三款【同时】掉登录，而"记住的账号"本身长度正常（1304）却解析失败 ——
-# 这和"解密的设备钥匙变了"表现一致。把它的指纹一起记下来，下次再"同时掉"就能一眼看出
-# 是不是这把共享钥匙被动过（变了 = 所有旧记录都解不开，只能重登）。
+# 共享设备元数据（HKCU\Software\miHoYoSDK），不等同于 SDK 的加密密钥。
+# 它们的变化或不变都不能单独证明三个游戏会话为何失效。
 _SDK_KEY = "Software\\miHoYoSDK"
 _SDK_VALS = ("MIHOYOSDK_DEVICE_ID", "MIHOYOSDK_SEED_ID")
 

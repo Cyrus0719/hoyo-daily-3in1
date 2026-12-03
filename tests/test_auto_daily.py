@@ -12,6 +12,30 @@ from instance_lock import InstanceLock
 
 
 class DailyTests(unittest.TestCase):
+    def setUp(self):
+        for item in (patch("login_helper.start_sdk_observation"),
+                     patch("login_helper.start_sdk_risk_watch", return_value=None)):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_last_game_risk_is_drained_and_watcher_is_joined_before_return(self):
+        adapter, watcher = Mock(), Mock()
+        adapter.wait.return_value = True
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", return_value=False), \
+                patch.object(daily, "build_adapter", return_value=adapter), \
+                patch.object(daily, "kill_game", return_value=True), \
+                patch("adl_guard.check_and_repair", return_value={}), \
+                patch("login_helper.start_sdk_risk_watch", return_value=watcher), \
+                patch("login_helper._sdk_risk_detected", return_value=True) as drain, \
+                patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.snapshot_adl"):
+            result = daily.run_game("genshin", {"genshin": {"display": {"auto_switch_window": False}}})
+        self.assertEqual(result, "blocked")
+        watcher.stop.assert_called_once()
+        watcher.join.assert_called_once()
+        drain.assert_called_with(drain=True)
+
     def test_first_run_loads_example_without_writing_dry_run(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "daily_config.yaml"
@@ -98,6 +122,7 @@ class DailyTests(unittest.TestCase):
                 patch.object(daily, "kill_game", return_value=True), \
                 patch("adl_guard.check_and_repair", return_value={}), \
                 patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.start_sdk_observation"), \
                 patch("login_helper.snapshot_adl"):
             self.assertEqual(daily.run_game("genshin", cfg), "error")
 
@@ -122,6 +147,7 @@ class DailyTests(unittest.TestCase):
                 patch.object(daily, "kill_game", return_value=True), \
                 patch("adl_guard.check_and_repair", return_value={}), \
                 patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.start_sdk_observation"), \
                 patch("login_helper.snapshot_adl"):
             self.assertEqual(daily.run_game("genshin", {"genshin": {}}), "error")
             restore.assert_not_called()

@@ -387,8 +387,17 @@ class ZZZAdapter:
     def _wait_once(self, timeout_s: int) -> bool:
         if self.proc is None:
             return False
-        try:
-            self.proc.wait(timeout=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if login_helper is not None:
+                reason = login_helper.automation_block_reason("zzz")
+                if reason:
+                    log.error("[zzz] %s", reason)
+                    return False
+            try:
+                self.proc.wait(timeout=min(2, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                continue
             code = self.proc.returncode
             log.info("[zzz] OneDragon 退出 code=%s（本次耗时 %.1f 秒）", code, time.time() - self._t0)
             if code != 0:
@@ -396,9 +405,8 @@ class ZZZAdapter:
                 log.error("[zzz] OneDragon 非正常退出（code=%s），本次判定为失败", code)
                 return False
             return True
-        except subprocess.TimeoutExpired:
-            log.warning("[zzz] OneDragon 超时(%ss)，终止", timeout_s)
-            return False
+        log.warning("[zzz] OneDragon 超时(%ss)，终止", timeout_s)
+        return False
 
     def wait(self, timeout_s: int) -> bool:
         """等 OneDragon CLI 跑完，并按日志判定成败；3 分钟内收工就重试一次。
@@ -418,6 +426,8 @@ class ZZZAdapter:
             ok = _finish_check(self._log_base)
         if ok:
             return True
+        if login_helper is not None and login_helper.automation_block_reason("zzz"):
+            return False
         # A short configured timeout can leave the first child alive. Never
         # launch another engine against the same game while it is still active.
         if self.proc.poll() is None:

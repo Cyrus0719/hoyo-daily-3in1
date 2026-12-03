@@ -14,6 +14,81 @@ from adapters import bettergi, starrail, zzz
 
 
 class BetterGIRegressionTests(unittest.TestCase):
+    def test_risk_during_engine_wait_stops_engine_without_waiting_for_exit(self):
+        helper = SimpleNamespace(automation_block_reason=Mock(return_value="account risk"))
+        adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", helper), \
+                patch.object(bettergi, "_log_size", return_value=0), \
+                patch.object(bettergi, "_run_hidden") as process_query, \
+                patch.object(adapter, "stop") as stop:
+            self.assertFalse(adapter._wait_exit(30))
+        self.assertTrue(adapter.failed)
+        process_query.assert_not_called()
+        stop.assert_called_once()
+
+    def test_passwords_disabled_still_prepares_token_session_before_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: False,
+                                 ensure_session=Mock(return_value=(True, "token session ready")))
+        adapter = bettergi.BetterGIAdapter({"client_path": "C:/Game/YuanShen.exe", "auto_login": False},
+                                          [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", helper), \
+                patch.object(bettergi, "kill_bettergi_if_running"), \
+                patch.object(bettergi, "kill_game_if_running") as close, \
+                patch.object(bettergi, "_log_baseline"), \
+                patch.object(bettergi, "_game_log_size", return_value=0), \
+                patch.object(bettergi.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_run_one_dragon") as run:
+            adapter.start()
+        helper.ensure_session.assert_called_once()
+        close.assert_not_called()
+        run.assert_called_once()
+        self.assertTrue(adapter._session_prepared)
+
+    def test_passwords_disabled_and_manual_prompt_never_starts_native_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: False,
+                                 ensure_session=Mock(return_value=(False, "manual login required")))
+        adapter = bettergi.BetterGIAdapter({"client_path": "C:/Game/YuanShen.exe", "auto_login": False},
+                                          [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", helper), \
+                patch.object(bettergi, "kill_bettergi_if_running"), \
+                patch.object(bettergi, "kill_game_if_running") as close, \
+                patch.object(bettergi.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_run_one_dragon") as run:
+            with self.assertRaisesRegex(RuntimeError, "manual login required"):
+                adapter.start()
+        helper.ensure_session.assert_called_once()
+        close.assert_not_called()
+        run.assert_not_called()
+
+    def test_unavailable_helper_cannot_fall_back_to_native_startup(self):
+        adapter = bettergi.BetterGIAdapter({"client_path": "C:/Game/YuanShen.exe"}, [{"name": "domain"}])
+        with patch.object(bettergi, "login_helper", None), \
+                patch.object(bettergi, "kill_bettergi_if_running") as kill, \
+                patch.object(adapter, "_run_one_dragon") as run:
+            with self.assertRaisesRegex(RuntimeError, "会话检查不可用"):
+                adapter.start()
+        kill.assert_not_called()
+        run.assert_not_called()
+
+    def test_generic_sdk_decode_diagnostics_do_not_override_completed_engine(self):
+        with tempfile.TemporaryDirectory() as td:
+            game_log = Path(td) / "output_log.txt"
+            game_log.write_text("Decode exception has occurred.\nfailed to parse account list\n", encoding="utf-8")
+            for complete, engine_failed in ((True, False), (False, False), (True, True)):
+                with self.subTest(complete=complete, engine_failed=engine_failed):
+                    adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
+                    adapter._run_started_at = 0
+                    adapter._game_log_base = 0
+                    adapter._session_prepared = True
+                    with patch.object(bettergi, "GENSHIN_GAME_LOG", game_log), \
+                            patch.object(bettergi, "_report_log_failures", return_value=engine_failed), \
+                            patch.object(bettergi, "_log_has_mark", return_value=complete), \
+                            patch.object(bettergi, "_heal_combat_script"):
+                        adapter._finish_check()
+                    self.assertEqual(adapter.failed, engine_failed or not complete)
+
     def test_successful_automatic_login_preserves_instance_for_engine(self):
         helper = SimpleNamespace(automation_block_reason=lambda game: "",
                                  password_login_allowed=lambda game: True,
@@ -87,6 +162,76 @@ class BetterGIRegressionTests(unittest.TestCase):
 
 
 class StarRailRegressionTests(unittest.TestCase):
+    def test_risk_during_engine_wait_stops_engine_without_waiting_for_exit(self):
+        helper = SimpleNamespace(automation_block_reason=Mock(return_value="account risk"))
+        adapter = starrail.StarRailAdapter({}, [])
+        with patch.object(starrail, "login_helper", helper), \
+                patch.object(starrail, "_log_size", return_value=0), \
+                patch.object(starrail, "_pids") as process_query, \
+                patch.object(adapter, "_kill_engine") as stop:
+            self.assertEqual(adapter._wait_once(30), (False, "blocked"))
+        process_query.assert_not_called()
+        stop.assert_called_once()
+
+    def test_risk_appearing_after_failed_wait_blocks_restart_and_game_close(self):
+        helper = SimpleNamespace(automation_block_reason=Mock(side_effect=["", "account risk"]))
+        adapter = starrail.StarRailAdapter({}, [])
+        with patch.object(starrail, "login_helper", helper), \
+                patch.object(adapter, "_wait_once", return_value=(False, "early")), \
+                patch.object(adapter, "_kill_engine") as stop, \
+                patch.object(adapter, "_spawn") as spawn, \
+                patch.object(starrail.game_proc, "close") as close:
+            self.assertFalse(adapter.wait(30))
+        stop.assert_called_once()
+        spawn.assert_not_called()
+        close.assert_not_called()
+
+    def test_passwords_disabled_still_prepares_token_session_before_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: False,
+                                 ensure_session=Mock(return_value=(True, "token session ready")))
+        adapter = starrail.StarRailAdapter({"client_path": "C:/Game/StarRail.exe", "auto_login": False}, [])
+        with patch.object(starrail, "login_helper", helper), \
+                patch.object(Path, "exists", return_value=True), \
+                patch.object(starrail, "write_config"), \
+                patch.object(starrail, "_log_baseline", return_value={}), \
+                patch.object(starrail, "kill_game_if_running") as close, \
+                patch.object(starrail.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_spawn") as spawn:
+            adapter.start()
+        helper.ensure_session.assert_called_once()
+        close.assert_not_called()
+        spawn.assert_called_once()
+        self.assertTrue(adapter._session_prepared)
+
+    def test_passwords_disabled_and_manual_prompt_never_starts_native_engine(self):
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: False,
+                                 ensure_session=Mock(return_value=(False, "manual login required")))
+        adapter = starrail.StarRailAdapter({"client_path": "C:/Game/StarRail.exe", "auto_login": False}, [])
+        with patch.object(starrail, "login_helper", helper), \
+                patch.object(Path, "exists", return_value=True), \
+                patch.object(starrail, "write_config"), \
+                patch.object(starrail, "_log_baseline", return_value={}), \
+                patch.object(starrail, "kill_game_if_running") as close, \
+                patch.object(starrail.win_guard, "watch_async", return_value=Mock()), \
+                patch.object(adapter, "_spawn") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "manual login required"):
+                adapter.start()
+        helper.ensure_session.assert_called_once()
+        close.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_unavailable_helper_cannot_fall_back_to_native_startup(self):
+        adapter = starrail.StarRailAdapter({"client_path": "C:/Game/StarRail.exe"}, [])
+        with patch.object(starrail, "login_helper", None), \
+                patch.object(starrail, "write_config") as config, \
+                patch.object(adapter, "_spawn") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "会话检查不可用"):
+                adapter.start()
+        config.assert_not_called()
+        spawn.assert_not_called()
+
     def test_successful_automatic_login_is_not_closed_before_engine(self):
         helper = SimpleNamespace(automation_block_reason=lambda game: "",
                                  password_login_allowed=lambda game: True,
@@ -196,6 +341,17 @@ class StarRailRegressionTests(unittest.TestCase):
 
 
 class ZZZRegressionTests(unittest.TestCase):
+    def test_risk_interrupts_wait_and_cannot_retry_or_close_game(self):
+        adapter = zzz.ZZZAdapter({}, [])
+        adapter.proc = Mock()
+        helper = SimpleNamespace(automation_block_reason=Mock(return_value="account risk"))
+        with patch.object(zzz, "login_helper", helper), \
+                patch.object(adapter, "_spawn") as spawn, \
+                patch.object(zzz.game_proc, "close") as close:
+            self.assertFalse(adapter.wait(30))
+        adapter.proc.wait.assert_not_called()
+        spawn.assert_not_called()
+        close.assert_not_called()
     def test_legacy_embedded_python_runtime_is_found(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -273,7 +429,7 @@ class ZZZRegressionTests(unittest.TestCase):
             project = root / "hoyo"
             (project / "adapters").mkdir(parents=True)
             source = zzz.SAFE_RUNNER.resolve().parents[1]
-            for module in ("login_helper.py", "win_guard.py", "game_proc.py", "instance_lock.py", "ocr_helper.py"):
+            for module in ("login_helper.py", "win_guard.py", "game_proc.py", "instance_lock.py", "ocr_helper.py", "sdk_session.py"):
                 (project / module).write_bytes((source / module).read_bytes())
             runner = project / "adapters" / "onedragon_safe_runner.py"
             runner.write_bytes(zzz.SAFE_RUNNER.read_bytes())

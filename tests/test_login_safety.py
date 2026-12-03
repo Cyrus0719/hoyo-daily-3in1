@@ -356,9 +356,14 @@ class LoginFlowTests(unittest.TestCase):
         patches = {
             'SAFETY_FILE': self.directory / 'login_safety.json', 'PAUSE_FILE': self.directory / 'PAUSED',
             '_CFG_FILE': self.config, 'SHOT_DIR': self.directory / 'shots',
+            '_SDK_OBSERVERS': {}, '_SDK_RISK_SEEN': False,
         }
         for key, value in patches.items():
             self.stack.enter_context(patch.object(login_helper, key, value))
+        self.stack.enter_context(patch.object(login_helper, '_ocr_ready', return_value=True))
+        self.stack.enter_context(patch('sdk_session.SDK_LOGS', {
+            game: self.directory / (game + '.log') for game in ('genshin', 'starrail', 'zzz')
+        }))
         self.stack.enter_context(patch.object(login_helper, 'load_accounts', return_value={
             key: {'account': '12345678901', 'password': 'fictional-password'} for key in ('genshin','starrail','zzz')
         }))
@@ -417,6 +422,51 @@ class LoginFlowTests(unittest.TestCase):
         password_login.assert_not_called()
         self.assertEqual(self.click.call_count, 1)
         self.assertFalse(login_helper.SAFETY_FILE.exists())
+
+    def test_password_disabled_still_enters_remembered_session_without_credentials(self):
+        self.config.write_text('auto_login: false', encoding='utf-8')
+        title = [dict(self.button), {'text': '123****8901，欢迎回来', 'score': 1}]
+        self.ocr.run.side_effect = [title, title, title, self.world, self.world, self.world]
+        def check_navigation(*_args, **_kwargs):
+            self.assertTrue(login_helper._can_interact())
+            self.assertTrue(login_helper._ATTEMPT_CONTEXT.session_navigation)
+            self.assertFalse(login_helper.password_login_allowed('genshin'))
+            return True
+        self.click.side_effect = check_navigation
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=True), \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, 'get_account') as account, \
+                patch.object(login_helper, 'try_login') as password:
+            ok, message = login_helper.ensure_session('genshin', 'YuanShen.exe', timeout_s=30)
+        self.assertTrue(ok, message)
+        self.assertFalse(login_helper._ATTEMPT_CONTEXT.session_navigation)
+        account.assert_not_called()
+        password.assert_not_called()
+
+    def test_password_disabled_form_stops_without_loading_or_submitting_credentials(self):
+        self.config.write_text('auto_login: false', encoding='utf-8')
+        import game_proc
+        with patch.object(game_proc, 'running', return_value=True), \
+                patch.object(login_helper, '_wait_usable_window', return_value=(1,(0,0,1920,1080))), \
+                patch.object(login_helper, 'Ocr', return_value=self.ocr), \
+                patch.object(login_helper, 'get_account') as account, \
+                patch.object(login_helper, 'try_login') as password:
+            ok, message = login_helper.ensure_session('genshin', 'YuanShen.exe', timeout_s=30)
+        self.assertFalse(ok)
+        self.assertIn('手动登录', message)
+        account.assert_not_called()
+        password.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_missing_session_reader_fails_before_launching_a_game(self):
+        with patch.object(login_helper, '_ocr_ready', return_value=False), \
+                patch.object(login_helper.subprocess, 'Popen') as spawn:
+            ok, message = login_helper.ensure_session('genshin', 'YuanShen.exe', launch_cmd=['fictional.exe'], timeout_s=30)
+        self.assertFalse(ok)
+        self.assertIn('识别运行环境', message)
+        spawn.assert_not_called()
 
     def test_sparse_authenticated_world_uses_one_menu_probe_then_positive_hud_confirmation(self):
         sparse = [{'text':'UID:123456789','score':1}]

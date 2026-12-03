@@ -298,37 +298,31 @@ class StarRailAdapter:
 
     def start(self):
         self._deadline = time.monotonic() + float(self.cfg.get("timeout_minutes", 90)) * 60
-        if login_helper is not None:
-            reason = login_helper.automation_block_reason("starrail")
-            if reason:
-                raise RuntimeError(reason)
+        if login_helper is None:
+            raise RuntimeError("崩铁会话检查不可用，已停止运行，避免引擎反复启动或切换账号")
+        reason = login_helper.automation_block_reason("starrail")
+        if reason:
+            raise RuntimeError(reason)
         if not EXE.exists():
             raise FileNotFoundError(f"未找到三月七主程序: {EXE}（请先下载 March7thAssistant_full.zip 并解压）")
         write_config(self.cfg, self.targets, self.cfg.get("client_path", ""))
         self._base = _log_baseline()   # 只看本次新增的日志（昨天的报错不能算今天）
-        # 先关掉已经在跑的崩铁再交给三月七启动（同原神适配器的做法）。
-        # 2026-11-13 事故：跑的时候用户正开着全屏 2560x1600 的崩铁 —— 三月七连试 5 次
-        #   「请在游戏设置内手动切换为 1920x1080 窗口」都没成功（win_guard 的 SetWindowPos
-        #   对已运行的全屏游戏同样拉不动）→「游戏分辨率不正确」→ 它自己 terminate+重启 →
-        #   12:49:46 起「截图失败：没有找到游戏窗口」×10 → 我们判必死杀进程，整轮 ok=False。
-        if (login_helper is not None and self.cfg.get("auto_login", True) is True
-                and login_helper.password_login_allowed("starrail")):
-            path = self.cfg.get("client_path") or ""
-            if not path:
-                raise ValueError("崩铁自动登录需要配置游戏路径")
-            self._guard = win_guard.watch_async("starrail")
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("崩铁准备阶段已超过总运行时限")
-            ok, message = login_helper.ensure_session(
-                "starrail", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
-                timeout_s=remaining)
-            if not ok:
-                raise RuntimeError("崩铁自动登录未完成：%s" % message)
-            self._session_prepared = True
-            log.info("[March7th] %s；保留同一游戏实例交给引擎", message)
-        elif not kill_game_if_running(self.cfg.get("client_path", "")):
-            raise RuntimeError("崩铁尚未退出，已停止运行以保留当前会话")
+        path = self.cfg.get("client_path") or ""
+        if not path:
+            raise ValueError("崩铁会话准备需要配置游戏路径")
+        self._guard = win_guard.watch_async("starrail")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("崩铁准备阶段已超过总运行时限")
+        # Always prepare a token session first. Native startup may switch
+        # accounts and terminate/restart on login errors, even without passwords.
+        ok, message = login_helper.ensure_session(
+            "starrail", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
+            timeout_s=remaining)
+        if not ok:
+            raise RuntimeError("崩铁会话准备未完成：%s" % message)
+        self._session_prepared = True
+        log.info("[March7th] %s；保留同一游戏实例交给引擎", message)
         # 登录准备阶段只使用一个游戏实例，成功后直接接管，不关掉重开。
         log.info("[March7th] 启动完整运行 main ...")
         self._spawn()
@@ -381,10 +375,14 @@ class StarRailAdapter:
         deadline = time.monotonic() + timeout_s
         self._deadline = min(self._deadline, deadline) if self._deadline is not None else deadline
         for attempt in (0, 1):
+            if self._stop_if_blocked():
+                return False
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 return False
             ok, code = self._wait_once(max(1, math.ceil(remaining)))
+            if self._stop_if_blocked():
+                return False
             if ok:
                 return True
             if self._session_prepared:
@@ -396,6 +394,8 @@ class StarRailAdapter:
                 # 登录只能由启动前的单次准备处理；途中失效不再关游戏补登。
                 if not self._repair_login():
                     return False
+            if self._stop_if_blocked():
+                return False
             log.warning("[March7th] 这一趟没干成（%s）—— 重跑一趟（第 2 次）", code)
             try:
                 # 只杀引擎：stop() 会连登录兜底和窗口兜底线程一起停掉，重跑就没人看窗口了
@@ -419,6 +419,15 @@ class StarRailAdapter:
                 return False
         return False
 
+    def _stop_if_blocked(self) -> bool:
+        reason = (login_helper.automation_block_reason("starrail") if login_helper is not None
+                  else "崩铁会话检查不可用")
+        if not reason:
+            return False
+        log.error("[March7th] %s；停止引擎，不重启或追加登录", reason)
+        self._kill_engine()
+        return True
+
     def _repair_login(self) -> bool:
         """A session failure requires manual login; do not restart to submit passwords."""
         log.error("[March7th] 账号登录过期，已停止本次自动化。请手动登录一次崩铁，确认账号正常后再运行")
@@ -434,6 +443,8 @@ class StarRailAdapter:
         last_progress = time.time()
         misses = 0
         while time.time() < end:
+            if self._stop_if_blocked():
+                return False, "blocked"
             pids = _pids("March7th Assistant.exe")
             if pids is None:
                 # tasklist 自己也失败了：绝不当成"引擎退出了"，否则会把正在跑的这一趟误杀

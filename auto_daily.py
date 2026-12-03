@@ -160,6 +160,7 @@ def run_game(game_key, games_cfg, dry_run=False):
     snap = None
     snap_src = "current"
     adl_watch = None
+    sdk_watch = None
     adapter = None
     started = False
     result = "error"
@@ -186,6 +187,8 @@ def run_game(game_key, games_cfg, dry_run=False):
             log.info("[%s] 已切换为窗口化（恢复来源=%s）", game_key, snap_src)
         try:
             import login_helper
+            login_helper.start_sdk_observation(game_key)
+            sdk_watch = login_helper.start_sdk_risk_watch()
             adl_watch = login_helper.start_adl_watch(game_key)
         except Exception:
             pass
@@ -199,6 +202,9 @@ def run_game(game_key, games_cfg, dry_run=False):
         log.error("[%s] 执行异常：%s", game_key, str(exc))
         result = "error"
     finally:
+        if sdk_watch is not None:
+            sdk_watch.stop()
+            sdk_watch.join()
         if adl_watch is not None:
             try:
                 adl_watch.stop()
@@ -241,6 +247,8 @@ def run_game(game_key, games_cfg, dry_run=False):
                 login_helper.snapshot_adl("after-%s(%s)" % (game_key, result))
             except Exception:
                 pass
+        if sdk_watch is not None and login_helper._sdk_risk_detected(drain=True):
+            result = "blocked"
     log.info("[%s] 执行结束 ok=%s（%s）", game_key, result == "ok", result)
     return result
 
@@ -367,11 +375,9 @@ def _needs_admin_for_login(args, cfg):
     if not args.game and not scheduler.get("enabled", True):
         return False
     games = [args.game] if args.game and args.game != "all" else scheduler.get("run_order", list(GAME_KEYS))
-    import login_helper
     configured = cfg.get("games", {})
     return any(key in configured and configured[key].get("enabled", True)
-               and configured[key].get("auto_login", True) is True
-               and login_helper.password_login_allowed(key) for key in games)
+               for key in games)
 
 
 def _sync_task_time(sched: dict) -> None:
