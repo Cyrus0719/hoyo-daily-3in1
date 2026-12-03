@@ -62,7 +62,7 @@ class InstalledPanelLaunchTests(unittest.TestCase):
     def test_first_manual_run_uses_bundled_python_without_a_registered_task(self):
         from config_center import api
         with tempfile.TemporaryDirectory(prefix='HoYo 新用户 ') as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             (root / '.runtime').mkdir()
             (root / '.runtime/python.exe').write_bytes(b'fixture, never executed')
             (root / 'auto_daily.py').write_text('# fixture', encoding='utf-8')
@@ -89,7 +89,7 @@ class InstalledPanelLaunchTests(unittest.TestCase):
     def test_incomplete_runtime_returns_error_before_claiming_a_job_started(self):
         from config_center import api
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             (root / '.runtime').mkdir()
             (root / 'auto_daily.py').write_text('# fixture', encoding='utf-8')
             with patch.object(api, 'BASE', root), \

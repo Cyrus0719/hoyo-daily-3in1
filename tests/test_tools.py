@@ -14,7 +14,7 @@ import tools_manager as tm
 class ToolUpdateTests(unittest.TestCase):
     def test_failed_environment_preparation_keeps_old_tool_and_user_data(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             target = root / 'OneDragon-ref'
             (target / 'src/zzz_od/gui').mkdir(parents=True)
             (target / 'src/zzz_od/gui/app.py').write_text('old source')
@@ -42,7 +42,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_custom_mirror_order_is_saved_and_used_for_download(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             with patch.object(tm, '_SRC_FILE', root / 'sources.json'):
                 mirrors = ['https://mirror.example/', 'https://second-mirror.example/']
                 info = tm.save_sources(order=['extra1', 'extra0', 'direct'], extra_mirrors=mirrors)
@@ -69,7 +69,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_merge_copy_failure_keeps_complete_old_installation(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             target = root / 'engine'
             (target / 'User').mkdir(parents=True)
             (target / 'User' / 'config.json').write_text('my config')
@@ -90,7 +90,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_publish_rename_failure_restores_complete_old_installation(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             target = root / 'engine'
             target.mkdir()
             (target / 'engine.exe').write_text('old engine')
@@ -126,7 +126,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_incompatible_archive_keeps_existing_installation(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             target = root / 'target'
             target.mkdir()
             (target / 'engine.exe').write_text('old')
@@ -144,7 +144,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_update_preserves_user_config_and_scripts(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             target = root / 'tools' / 'BetterGI'
             user = target / 'User'
             user.mkdir(parents=True)
@@ -180,7 +180,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_zip_traversal_fails_before_installing(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             archive = root / 'bad.zip'
             with zipfile.ZipFile(archive, 'w') as z:
                 z.writestr('../outside.txt', 'bad')
@@ -190,7 +190,7 @@ class ToolUpdateTests(unittest.TestCase):
 
     def test_zip_symlinks_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             archive = root / 'bad.zip'
             with zipfile.ZipFile(archive, 'w') as z:
                 link = zipfile.ZipInfo('wrapper/link')
@@ -217,7 +217,7 @@ class FirstUseEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
-        self.base = Path(self.folder.name)
+        self.base = Path(self.folder.name).resolve()
         self.tool = self.base / 'OneDragon-ref'
         self.patch = patch.object(tm, 'BASE', self.base)
         self.patch.start()
