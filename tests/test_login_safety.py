@@ -468,7 +468,7 @@ class LoginFlowTests(unittest.TestCase):
         self.assertIn('识别运行环境', message)
         spawn.assert_not_called()
 
-    def test_sparse_authenticated_world_uses_one_menu_probe_then_positive_hud_confirmation(self):
+    def test_sparse_authenticated_world_is_handed_over_without_changing_game_menu(self):
         sparse = [{'text':'UID:123456789','score':1}]
         self.ocr.run.side_effect = [sparse,sparse,sparse,self.world,self.world,self.world]
         import game_proc
@@ -479,7 +479,7 @@ class LoginFlowTests(unittest.TestCase):
                 patch.object(login_helper, 'try_login') as password_login:
             ok, message = login_helper.ensure_session('genshin','YuanShen.exe',timeout_s=30)
         self.assertTrue(ok,message)
-        menu.assert_called_once()
+        menu.assert_not_called()
         password_login.assert_not_called()
 
     def test_sparse_menu_probe_requires_three_frames_after_an_empty_observation(self):

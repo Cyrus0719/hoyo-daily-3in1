@@ -1128,6 +1128,7 @@ def _session_evidence(boxes) -> str:
 
 
 def _world_evidence(boxes, game: str) -> bool:
+    """Evidence the task engine can take over an authenticated game or menu."""
     evidence = _session_evidence(boxes)
     if not evidence:
         return False
@@ -1135,6 +1136,11 @@ def _world_evidence(boxes, game: str) -> bool:
     joined = " ".join(texts)
     if _is_welcome(boxes) or any(text in ("进入游戏", "点击进入", "点击进入游戏", "点击任意位置", "点击任意位置继续", "开始游戏") for text in texts):
         return False
+    # UID is also visible inside authenticated menus such as Wish. The engines
+    # already navigate those menus themselves. Requiring main-HUD vocabulary
+    # here prevented their launch even though login had completed successfully.
+    if evidence == "uid":
+        return True
     hints = {
         "genshin": ("派蒙", "冒险等阶", "冒险等级", "任务", "背包", "角色", "元素视野", "队伍配置"),
         "starrail": ("开拓等级", "每日实训", "开拓力", "星际和平指南", "任务", "跃迁", "队伍"),
@@ -1714,7 +1720,11 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
     total = float(timeout_s) if timeout_s is not None else wait_window_s + login_wait_s
     if total <= 0:
         return False, "本款游戏总时限已用完"
-    deadline = time.monotonic() + total
+    preparation_budget = min(total, max(0.0, float(wait_window_s)) + max(0.0, float(login_wait_s)))
+    if preparation_budget <= 0:
+        return False, "游戏启动准备时限已用完"
+    started_at = time.monotonic()
+    deadline = started_at + preparation_budget
     import game_proc
     if not game_proc.running(exe):
         command = list(launch_cmd or [])
@@ -1737,8 +1747,10 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
     login_since = None
     login_tried = False
     entry_clicks = 0
-    menu_probed = False
     last_entry_click = -100.0
+    last_progress = -100.0
+    log.info("[session] %s 已获得游戏窗口；启动准备最多 %.0f 秒，识别已登录画面后启动自动工具",
+             game, preparation_budget)
     try:
         while _remaining(deadline) > 0:
             if automation_block_reason(game):
@@ -1746,6 +1758,20 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             shot = SHOT_DIR / ("%s_session_probe.png" % game)
             if not _grab(hwnd, shot):
                 clean = world_clean = 0
+                # Unity can replace its initial warning/splash window. A stale
+                # HWND must never hold the whole daily run at the first frame.
+                replacement, rect = _wait_usable_window(exe, timeout_s=min(2, _remaining(deadline)))
+                if replacement and rect:
+                    if replacement != hwnd:
+                        log.info("[session] %s 游戏窗口已更换，重新绑定后继续检查", game)
+                        login_since = None
+                    hwnd = replacement
+                elif not game_proc.running(exe):
+                    return False, "游戏已退出，已结束启动准备；没有重新拉起游戏或追加登录"
+                if time.monotonic() - last_progress >= 15:
+                    last_progress = time.monotonic()
+                    log.info("[session] %s 暂未取得有效游戏画面，正在重新查找窗口；启动准备剩余 %.0f 秒",
+                             game, _remaining(deadline))
                 time.sleep(min(1.0, _remaining(deadline)))
                 continue
             boxes = ocr.run(shot)
@@ -1754,7 +1780,8 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                 return False, risk
             world_clean = world_clean + 1 if _world_evidence(boxes, game) else 0
             if world_clean >= 3:
-                return True, "已连续三次确认游戏主界面；保持同一游戏进程并交给引擎继续"
+                log.info("[session] %s 已连续确认现有登录会话，交给自动工具继续处理游戏与菜单", game)
+                return True, "已连续三次确认可接管的已登录画面；保持同一游戏进程并启动自动工具"
             clean = clean + 1 if _session_evidence(boxes) else 0
             button = _entry_button(boxes)
             if clean >= 3 and button is not None and entry_clicks < 2 and time.monotonic() - last_entry_click >= 10:
@@ -1775,11 +1802,6 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                     finally:
                         _ATTEMPT_CONTEXT.session_navigation = False
                         _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = "", None
-            if (clean >= 3 and not world_clean and _session_evidence(boxes) == "uid"
-                    and button is None and not _is_welcome(boxes) and not menu_probed):
-                menu_probed = True
-                _open_session_menu(hwnd, game, deadline)
-                clean = 0
             if is_login_screen(boxes):
                 if login_since is None:
                     login_since = time.monotonic()
@@ -1801,8 +1823,13 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                     clean = 0
             elif boxes:
                 login_since = None
+            if time.monotonic() - last_progress >= 15:
+                last_progress = time.monotonic()
+                state = "等待已有会话进入游戏" if clean else ("等待登录界面处理" if login_since is not None else "等待启动提示或画面识别")
+                log.info("[session] %s %s；启动准备已用 %.0f 秒，剩余 %.0f 秒",
+                         game, state, time.monotonic() - started_at, _remaining(deadline))
             time.sleep(min(2.0, _remaining(deadline)))
-        return False, "未在总时限内确认游戏主界面；没有重新启动或追加密码提交"
+        return False, "未在 %.0f 秒启动准备时限内确认可接管的登录画面；请检查游戏窗口/启动提示。没有重新启动或追加密码提交" % preparation_budget
     finally:
         ocr.close()
 
