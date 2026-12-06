@@ -9,6 +9,7 @@
 #   3) 配置 CompletionAction="关闭游戏和软件"，BetterGI 跑完会自动关游戏并退出自身
 import ctypes
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import tempfile
 def _run_hidden(cmd, **kw):
     """静默子进程：无控制台窗口（提权 pythonw 下反复闪终端的问题修复）。"""
     kw.setdefault("capture_output", True)
@@ -587,25 +589,121 @@ def _team_names_from_log(text: str) -> list:
     return out
 
 
-def _append_fallback(names: list) -> list:
-    """把不认识的角色按通用连招补一行进我们自己的补全脚本，返回真正补进去的名字。"""
-    if not names:
-        return []
+def _combat_aliases() -> dict:
+    """Only emit tokens accepted by this installed engine's alias validator."""
+    table = BETTERGI_DIR / "GameTask" / "AutoFight" / "Assets" / "combat_avatar.json"
+    rows = json.loads(table.read_text(encoding="utf-8-sig"))
+    if not isinstance(rows, list):
+        raise ValueError("invalid combat avatar catalog")
+    aliases = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        tokens = row.get("alias")
+        if (not isinstance(name, str) or name in ("未知", "未知角色")
+                or str(row.get("id")) == "99999999" or not isinstance(tokens, list)):
+            continue
+        # BetterGI validates aliases, not the name field. Fail closed if its
+        # canonical name itself is not a valid token in this engine version.
+        if name not in tokens:
+            continue
+        for token in tokens:
+            if isinstance(token, str) and token:
+                aliases[token] = name
+    if not aliases:
+        raise ValueError("empty combat avatar catalog")
+    return aliases
+
+
+def _combat_name(name: str, aliases: dict) -> str:
+    name = str(name).strip()
+    if name in aliases:
+        return aliases[name]
+    # OCR's outfit label is not a combat-script alias. Strip only this known
+    # presentation suffix, then require an exact entry in the installed table.
+    name = re.sub(r"(?:\(和谐\)|（和谐）)$", "", name).strip()
+    return aliases.get(name, "")
+
+
+def _write_fallback(original: bytes, text: str) -> None:
+    """Keep a byte-exact backup before atomically changing our managed file."""
+    if original:
+        digest = hashlib.sha256(original).hexdigest()[:16]
+        backup = FALLBACK_SCRIPT.with_name(FALLBACK_SCRIPT.name + "." + digest + ".bak")
+        try:
+            with backup.open("xb") as fp:
+                fp.write(original)
+                fp.flush()
+                os.fsync(fp.fileno())
+        except FileExistsError:
+            if backup.read_bytes() != original:
+                raise OSError("combat backup name collision")
+    fd, temporary = tempfile.mkstemp(dir=AUTOFIGHT_DIR, prefix=".hoyo-combat-", suffix=".tmp")
     try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(temporary, FALLBACK_SCRIPT)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _append_fallback(names: list) -> list:
+    """Repair our generated script and append only engine-supported characters."""
+    try:
+        aliases = _combat_aliases()
         AUTOFIGHT_DIR.mkdir(parents=True, exist_ok=True)
-        existed = FALLBACK_SCRIPT.exists()
-        known = _script_avatar_names(FALLBACK_SCRIPT) if existed else set()
-        todo = [n for n in names if n and n not in known]
-        if not todo:
+        if FALLBACK_SCRIPT.is_symlink():
+            log.warning("[BetterGI] 补全脚本是链接，保留原文件，不自动修改")
             return []
-        with open(FALLBACK_SCRIPT, "a", encoding="utf-8") as fp:
-            if not existed:
-                fp.write(FALLBACK_HEADER)
-            for n in todo:
-                fp.write("%s %s\n" % (n, GENERIC_COMBAT))
+        original = FALLBACK_SCRIPT.read_bytes() if FALLBACK_SCRIPT.exists() else b""
+        text = original.decode("utf-8-sig") if original else FALLBACK_HEADER
+        if original and not text.startswith(FALLBACK_HEADER.splitlines()[0]):
+            log.warning("[BetterGI] 同名补全脚本由用户维护，保留原文件，不自动修改")
+            return []
+        repaired = []
+        known = set()
+        repairs = 0
+        for line in text.splitlines(keepends=True):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("//", "#")):
+                repaired.append(line)
+                continue
+            parts = stripped.split(None, 1)
+            canonical = _combat_name(parts[0], aliases)
+            if len(parts) != 2 or not canonical:
+                # Preserve the original text in a comment as well as in .bak;
+                # one invalid avatar would make BetterGI reject every row.
+                repaired.append("// hoyo-daily-3in1: 不支持的角色行已停用：" + stripped + "\n")
+                repairs += 1
+                continue
+            known.add(canonical)
+            if parts[0] not in aliases:
+                offset = line.index(parts[0])
+                line = line[:offset] + canonical + line[offset + len(parts[0]):]
+                repairs += 1
+            repaired.append(line)
+        todo = []
+        for name in names:
+            canonical = _combat_name(name, aliases)
+            if canonical and canonical not in known:
+                known.add(canonical)
+                todo.append(canonical)
+        updated = "".join(repaired)
+        if todo:
+            if updated and not updated.endswith(("\n", "\r")):
+                updated += "\n"
+            updated += "".join("%s %s\n" % (n, GENERIC_COMBAT) for n in todo)
+        if (original and updated != text) or todo:
+            _write_fallback(original, updated)
+            if repairs:
+                log.warning("[BetterGI] 已修复自动补全脚本中 %d 处不兼容角色名，原文已备份；自定义连招与注释保留", repairs)
         return todo
     except Exception as e:
-        log.warning("[BetterGI] 写战斗脚本补全文件失败: %s", e)
+        log.warning("[BetterGI] 战斗脚本补全未修改：%s", type(e).__name__)
         return []
 
 
@@ -628,7 +726,7 @@ def _heal_combat_script(text: str = "") -> None:
         global _HEAL_ADDED
         _HEAL_ADDED = list(added)
         log.warning("[BetterGI] 战斗脚本不认识这些角色 → 已把通用连招补进 %s: %s"
-                    "（打完这一趟就能一直匹配；「站在那里挨打」就是缺这个）",
+                    "（已按当前引擎支持的角色名校验，下次启动生效）",
                     FALLBACK_SCRIPT.name, "/".join(added))
 
 
@@ -667,6 +765,7 @@ class BetterGIAdapter:
         cfg_path = make_one_dragon_config("genshin", self.cfg, target, self.batch, idx,
                                           switch_override=override)
         name = cfg_path.stem
+        _append_fallback([])  # 修复旧版本生成的无效角色行，再交给引擎解析。
         log.info("[BetterGI] 启动一条龙配置 %s（秘境=%s）", name, target["name"])
         t0 = time.time()
         self.proc = _launch(BETTERGI_EXE, f"startOneDragon {name}", BETTERGI_DIR)

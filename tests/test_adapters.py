@@ -610,7 +610,7 @@ class ZZZRegressionTests(unittest.TestCase):
                     patch.object(zzz.game_proc, "running", return_value=False):
                 self.assertTrue(zzz.stash_game_settings(cfg))
                 original.write_bytes(b"automation-settings")
-                zzz.ZZZAdapter(cfg, []).after_kill()
+                self.assertTrue(zzz.restore_stashed_settings(cfg))
                 self.assertEqual(original.read_bytes(), b"my-original-display-settings")
 
     def test_login_failure_is_never_retried(self):

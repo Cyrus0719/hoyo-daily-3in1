@@ -1045,6 +1045,7 @@
   function gameBadge(last) {
     if (!last) return badge('还没跑过', 'dim');
     if (last.status === 'blocked') return badge('已阻止运行', 'warn');
+    if (last.status === 'busy') return badge('游戏已打开，本轮跳过', 'warn');
     if (last.status === 'skip') return badge('已跳过', 'dim');
     return badge(last.ok ? '成功' : '失败', last.ok ? 'ok' : 'err');
   }
@@ -1100,6 +1101,7 @@
       line.appendChild(gameBadge(g.last));
       if (g.last && g.last.at) line.appendChild(el('span', 'hint', '  ' + g.last.at));
       box.appendChild(line);
+      if (g.last && g.last.reason) box.appendChild(hint(g.last.reason));
       g3.appendChild(box);
     });
     gc.appendChild(g3);

@@ -146,6 +146,104 @@ class ConfigPrivacyTests(unittest.TestCase):
             self.assertEqual(runs['genshin']['status'], 'blocked')
             self.assertFalse(runs['genshin']['ok'])
 
+    def test_run_results_keep_each_game_time_and_safe_startup_failure_reason(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text(
+                '2026-12-06 07:18:28 INFO [genshin] 执行结束 ok=True（ok）\n'
+                '2026-12-06 07:42:54 INFO [starrail] 执行结束 ok=True（ok）\n'
+                '2026-12-06 07:42:55 ERROR [zzz] 执行异常：绝区零显示设置无法安全备份，请先恢复上次的显示备份 SyntheticSecret\n'
+                '2026-12-06 07:42:55 INFO [zzz] 执行结束 ok=False（error）\n', encoding='utf-8')
+            data = {'started_at': '2026-12-06 07:10:01', 'finished_at': '2026-12-06 07:42:55',
+                    'results': {'genshin': 'ok', 'starrail': 'ok', 'zzz': 'error'},
+                    'completed_at': {'genshin': '2026-12-06 07:18:28', 'starrail': '2026-12-06 07:42:54',
+                                     'zzz': '2026-12-06 07:42:55'}}
+            (logs / 'last_run.json').write_text(json.dumps(data), encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertEqual(runs['genshin']['at'], '2026-12-06 07:18:28')
+            self.assertEqual(runs['starrail']['at'], '2026-12-06 07:42:54')
+            self.assertIn('显示设置备份', runs['zzz']['reason'])
+            self.assertIn('未启动', runs['zzz']['reason'])
+            self.assertNotIn('SyntheticSecret', json.dumps(runs))
+
+    def test_busy_result_and_unlogged_blocked_game_have_explicit_explanations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text('2026-12-06 07:10:01 ERROR [genshin] 执行结束 ok=False：游戏已经在运行，请先退出游戏后再启动每日流程\n', encoding='utf-8')
+            (logs / 'last_run.json').write_text(json.dumps({
+                'started_at': '2026-12-06 07:10:00', 'finished_at': '2026-12-06 07:10:02',
+                'results': {'genshin': 'busy', 'zzz': 'blocked'},
+                'completed_at': {'genshin': '2026-12-06 07:10:01', 'zzz': '2026-12-06 07:10:02'}}), encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertEqual(runs['genshin']['status'], 'busy')
+            self.assertIn('已经在运行', runs['genshin']['reason'])
+            self.assertIn('保护', runs['zzz']['reason'])
+
+    def test_prior_run_failure_reason_does_not_leak_into_newer_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text(
+                '2026-12-05 07:00:00 ERROR [zzz] 执行异常：绝区零显示设置无法安全备份\n'
+                '2026-12-06 07:10:02 INFO [zzz] 执行结束 ok=False（error）\n', encoding='utf-8')
+            (logs / 'last_run.json').write_text(json.dumps({
+                'started_at': '2026-12-06 07:10:00', 'finished_at': '2026-12-06 07:10:02',
+                'results': {'zzz': 'error'}, 'completed_at': {'zzz': '2026-12-06 07:10:02'}}), encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertNotIn('显示设置备份', runs['zzz']['reason'])
+
+    def test_legacy_result_uses_matching_terminal_time_but_not_previous_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text(
+                '2026-12-05 07:20:00 INFO [starrail] 执行结束 ok=True（ok）\n'
+                '2026-12-06 07:18:28 INFO [genshin] 执行结束 ok=True（ok）\n', encoding='utf-8')
+            (logs / 'last_run.json').write_text(json.dumps({
+                'finished_at': '2026-12-06 07:42:55', 'results': {'genshin': 'ok', 'starrail': 'ok'}}), encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertEqual(runs['genshin']['at'], '2026-12-06 07:18:28')
+            self.assertEqual(runs['starrail']['at'], '2026-12-06 07:42:55')
+
+    def test_stale_display_error_cannot_describe_new_run_without_new_metadata(self):
+        cases = (
+            ('2026-12-05 07:10:00', ''),
+            ('2026-12-06 07:00:00', ''),
+            ('2026-12-06 07:10:00', '2026-12-06 07:10:01 INFO [zzz] 已切换为窗口化（恢复来源=current）\n'),
+        )
+        for legacy in (False, True):
+            for error_at, new_start in cases:
+                with self.subTest(legacy=legacy, error_at=error_at, has_start=bool(new_start)), tempfile.TemporaryDirectory() as folder:
+                    logs = Path(folder)
+                    daily = logs / 'daily.log'
+                    daily.write_text(
+                        error_at + ' ERROR [zzz] 上次的显示备份尚未恢复\n' + new_start
+                        + '2026-12-06 07:10:02 INFO [zzz] 执行结束 ok=False（error）\n', encoding='utf-8')
+                    if legacy:
+                        (logs / 'last_run.json').write_text(json.dumps({
+                            'finished_at': '2026-12-06 07:10:02', 'results': {'zzz': 'error'}}), encoding='utf-8')
+                    with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                        runs, _ = api._parse_daily_log()
+                    self.assertNotIn('显示设置备份', runs['zzz']['reason'])
+
+    def test_current_backup_exception_has_safe_explanation_without_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text(
+                '2026-12-06 07:10:01 ERROR [zzz] 执行异常：绝区零显示设置暂时无法安全备份，已保留现有设置 SyntheticSecret\n'
+                '2026-12-06 07:10:02 INFO [zzz] 执行结束 ok=False（error）\n', encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertIn('显示设置备份', runs['zzz']['reason'])
+            self.assertNotIn('SyntheticSecret', json.dumps(runs))
+
     def test_change_log_redacts_credentials_inside_parent_object(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

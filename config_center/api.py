@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -78,6 +79,22 @@ def _newest(pattern_dir: Path, pattern: str):
     return files[0] if files else None
 
 
+_RUN_REASONS = {
+    "ok": "自动工具报告本轮完成。",
+    "failed": "自动工具未确认本轮完成，请查看总控日志。",
+    "error": "本轮发生异常，请查看总控日志。",
+    "blocked": "暂停或登录保护阻止了运行，请到账号与登录页查看。",
+    "busy": "游戏已经在运行，本轮已跳过；退出游戏后可在下次计划运行。",
+    "skip": "本轮已按游戏开关跳过。",
+}
+_DISPLAY_BACKUP_REASON = "显示设置备份暂时无法安全处理，自动工具未启动。"
+
+
+def _run_result(status, at, reason=None):
+    return {"ok": status == "ok", "status": status, "at": at,
+            "reason": reason or _RUN_REASONS[status]}
+
+
 def _parse_daily_log(limit=4000):
     """从总控日志里取三个游戏最近一次的结果 + 最近一次整体结束时间。"""
     try:
@@ -85,21 +102,74 @@ def _parse_daily_log(limit=4000):
     except OSError:
         rows = []
     out = {}
+    details = {}
+    detail_times = {}
     last_ts = ""
     for line in rows:
         m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", line)
         if m:
             last_ts = m.group(1)
+        start = re.search(r"\[(genshin|starrail|zzz)\] (?:已切换为窗口化|GUI 进程清理:|引擎已启动)", line)
+        if start:
+            details.pop(start.group(1), None)
+        # Only translate known messages to fixed public explanations. Never send
+        # exception text (which can contain accounts or paths) to overview cards.
+        if "[zzz]" in line and any(marker in line for marker in (
+                "上次的显示备份尚未恢复", "显示设置无法安全备份", "显示设置暂时无法安全备份")):
+            details["zzz"] = (last_ts, _DISPLAY_BACKUP_REASON)
         m2 = re.search(r"\[(\w+)\] 执行结束 ok=(True|False)", line)
         if m2 and m2.group(1) in GAME_KEYS:
-            out[m2.group(1)] = {"ok": m2.group(2) == "True", "at": last_ts}
+            key = m2.group(1)
+            status_match = re.search(r"执行结束 ok=(?:True|False)（(\w+)）", line)
+            status = status_match.group(1) if status_match else ("ok" if m2.group(2) == "True" else "failed")
+            if "游戏已经在运行" in line:
+                status = "busy"
+            elif not status_match and m2.group(2) == "False" and "：" in line:
+                status = "blocked"
+            if status not in _RUN_REASONS:
+                status = "failed"
+            detail = details.pop(key, None)
+            # A missing terminal line from a previous crash must not lend its
+            # explanation to a later run, even without last_run.json metadata.
+            if detail:
+                try:
+                    age = (datetime.fromisoformat(last_ts) - datetime.fromisoformat(detail[0])).total_seconds()
+                    if detail[0][:10] != last_ts[:10] or not 0 <= age <= 300:
+                        detail = None
+                except ValueError:
+                    detail = None
+            reason = detail[1] if detail and status == "error" else None
+            out[key] = _run_result(status, last_ts, reason)
+            detail_times[key] = detail[0] if reason else ""
     try:
         result = json.loads((LOG_DIR / "last_run.json").read_text(encoding="utf-8"))
         finished = result.get("finished_at") or ""
+        started = result.get("started_at") or ""
+        completed = result.get("completed_at") or {}
+        if not isinstance(completed, dict):
+            completed = {}
         for key, status in (result.get("results") or {}).items():
-            if key in GAME_KEYS and status in ("ok", "failed", "error", "blocked", "skip"):
-                if finished >= (out.get(key) or {}).get("at", ""):
-                    out[key] = {"ok": status == "ok", "status": status, "at": finished}
+            if key in GAME_KEYS and status in _RUN_REASONS:
+                previous = out.get(key) or {}
+                previous_at = previous.get("at", "")
+                at = completed.get(key)
+                precise = (isinstance(at, str) and bool(re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", at))
+                           and started <= at <= finished)
+                if not precise:
+                    at = finished
+                if finished >= previous_at:
+                    # New runs carry precise per-game times. For old records,
+                    # a same-day matching terminal line is more precise than
+                    # the whole-round timestamp; never reuse yesterday's detail.
+                    same_run = (started <= previous_at <= finished if started else
+                                bool(previous_at) and previous_at[:10] == finished[:10])
+                    matching = same_run and previous.get("status") == status
+                    if not precise and matching and status != "skip":
+                        at = previous_at
+                    reason = previous.get("reason") if matching else None
+                    if started and detail_times.get(key, "") < started:
+                        reason = None
+                    out[key] = _run_result(status, at, reason)
         last_ts = max(last_ts, finished)
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -152,7 +222,7 @@ def summary():
         run = runs.get(key)
         games.append({
             "key": key, "name": name, "enabled": bool(g.get("enabled", True)),
-            "last": ({"ok": run["ok"], "at": run["at"], "status": run.get("status", "ok" if run["ok"] else "failed")} if run else None),
+            "last": ({"ok": run["ok"], "at": run["at"], "status": run["status"], "reason": run["reason"]} if run else None),
             "auto_login": bool(login.get("enabled")) and g.get("auto_login", True) is True,
         })
     return {

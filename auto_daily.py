@@ -459,9 +459,13 @@ def _stop_engines():
             log.warning("紧急收工失败：%s：%s", exe, exc)
 
 
-def _write_results(results):
+def _write_results(results, *, started_at=None, completed_at=None):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     data = {"finished_at": time.strftime("%Y-%m-%d %H:%M:%S"), "results": results}
+    if started_at is not None:
+        data["started_at"] = started_at
+    if completed_at is not None:
+        data["completed_at"] = completed_at
     fd, name = tempfile.mkstemp(dir=LOG_DIR, prefix="last_run-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -533,11 +537,14 @@ def _main_inner(argv=None):
             log.error("等待后检测到暂停/风险：%s", reason)
             return 3
         _log_tool_updates()
+    started_at = time.strftime("%Y-%m-%d %H:%M:%S")
     results = {}
+    completed_at = {}
     for game_key in games:
         # 在两款游戏之间重新检查，运行中新增暂停标记会阻止下一款启动。
         if not args.dry_run and PAUSE_FILE.exists():
             results[game_key] = "blocked"
+            completed_at[game_key] = time.strftime("%Y-%m-%d %H:%M:%S")
             continue
         game_cfg = dict(games_cfg.get(game_key, {}))
         if game_key in games_cfg:
@@ -546,8 +553,9 @@ def _main_inner(argv=None):
         if game_key in games_cfg:
             config[game_key] = game_cfg
         results[game_key] = run_game(game_key, config, dry_run=args.dry_run)
+        completed_at[game_key] = time.strftime("%Y-%m-%d %H:%M:%S")
     if not args.dry_run:
-        _write_results(results)
+        _write_results(results, started_at=started_at, completed_at=completed_at)
     print("==== 结果 ====")
     for key, value in results.items():
         print(f"  {key}: {value}")

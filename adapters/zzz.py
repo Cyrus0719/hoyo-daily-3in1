@@ -15,6 +15,7 @@ import subprocess
 import logging
 import math
 import re
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # 能 import 到项目根的模块
@@ -201,6 +202,50 @@ def _game_localstorage(cfg: dict):
     return p if p.is_dir() else None
 
 
+def _copy_display_settings(source: Path, target: Path, *, replace=True):
+    """Copy completely before publishing; a failed copy must leave the backup intact."""
+    temporary = target.with_name(".%s.%s.tmp" % (target.name, uuid.uuid4().hex))
+    try:
+        shutil.copy2(source, temporary)
+        if replace:
+            os.replace(temporary, target)
+        elif sys.platform == "win32":
+            # Windows rename refuses to replace a file created in the meantime.
+            os.rename(temporary, target)
+        else:
+            os.link(temporary, target)
+    except FileExistsError:
+        if replace:
+            raise
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _recover_abandoned_display_backup(cfg: dict) -> bool:
+    """Archive an interrupted run's backup without replacing current user settings."""
+    if game_proc.running("ZenlessZoneZero.exe"):
+        return False
+    dst = _game_localstorage(cfg)
+    stash = PROFILE_DIR / "_stash"
+    if dst is None:
+        return False
+    files = [p for p in stash.iterdir() if _is_display_file(p)] if stash.is_dir() else []
+    if not files:
+        return True
+    archive = PROFILE_DIR / "_recovered" / uuid.uuid4().hex
+    archive.mkdir(parents=True)
+    for source in files:
+        target = dst / source.name
+        if not target.exists():
+            _copy_display_settings(source, target, replace=False)
+            log.warning("[zzz] 已从历史遗留备份补回缺失的显示设置")
+        # A newer file can be a user's edit or an updated game's own settings.
+        # Keep it, and retain the old backup separately instead of guessing.
+        shutil.move(str(source), str(archive / source.name))
+    log.warning("[zzz] 已保留当前显示设置，并归档历史遗留备份: %s", archive)
+    return True
+
+
 def stash_game_settings(cfg: dict) -> bool:
     """把游戏自己的显示设置文件挪走（备份到 profiles/_stash）。
 
@@ -215,8 +260,8 @@ def stash_game_settings(cfg: dict) -> bool:
         return False
     stash = PROFILE_DIR / "_stash"
     stash.mkdir(parents=True, exist_ok=True)
-    if any(_is_display_file(f) for f in stash.iterdir()):
-        log.error("[zzz] 上次的显示备份尚未恢复，保留备份并停止换档: %s", stash)
+    if not _recover_abandoned_display_backup(cfg):
+        log.error("[zzz] 暂时无法安全整理上次的显示备份，已保留原文件")
         return False
     n = 0
     for f in sorted(dst.iterdir()):
@@ -238,7 +283,7 @@ def restore_stashed_settings(cfg: dict) -> bool:
     if not files:
         return False
     for source in files:
-        shutil.copy2(source, dst / source.name)
+        _copy_display_settings(source, dst / source.name)
         source.unlink()
     log.info("[zzz] 已恢复本次运行前的显示设置")
     return True
@@ -321,6 +366,7 @@ class ZZZAdapter:
         self._log_base = 0
         self._deadline = None
         self._allow_auto_login = False
+        self._display_prepared = False
 
     def _command(self):
         command = [str(PY), str(SAFE_RUNNER), str(ONE_DRAGON_DIR)]
@@ -349,7 +395,8 @@ class ZZZAdapter:
         # 让游戏这次跑窗口模式：优先换成"窗口档"；没有窗口档就把它的设置挪走（回退用注册表）
         if _game_localstorage(self.cfg) is not None:
             if not stash_game_settings(self.cfg):
-                raise RuntimeError("绝区零显示设置无法安全备份，请先恢复上次的显示备份")
+                raise RuntimeError("绝区零显示设置暂时无法安全备份，已保留现有设置")
+            self._display_prepared = True
             swap_display_profile(self.cfg, "windowed")
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
@@ -471,9 +518,16 @@ class ZZZAdapter:
         return _finish_check(self._log_base)
 
     def after_kill(self):
-        """auto_daily 在"游戏已彻底退出"之后调用：换回用户自己的显示档（全屏）。"""
-        if not restore_stashed_settings(self.cfg):
-            swap_display_profile(self.cfg, "fullscreen")
+        """Restore only the backup created by this adapter's current run."""
+        if not self._display_prepared:
+            return
+        if game_proc.running("ZenlessZoneZero.exe"):
+            raise RuntimeError("绝区零仍在运行，已保留显示备份等待下次恢复")
+        stash = PROFILE_DIR / "_stash"
+        pending = stash.is_dir() and any(_is_display_file(p) for p in stash.iterdir())
+        if pending and not restore_stashed_settings(self.cfg):
+            raise RuntimeError("绝区零显示设置尚未恢复，已保留本次备份")
+        self._display_prepared = False
 
     def stop(self):
         if self._guard is not None:

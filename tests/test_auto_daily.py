@@ -98,10 +98,36 @@ class DailyTests(unittest.TestCase):
                     patch.object(daily, "_sync_task_time"), \
                     patch.object(daily, "_boot_guard"), \
                     patch.object(daily, "_final_display_safety"), \
+                    patch.object(daily, "_log_tool_updates"), \
                     patch.object(daily, "_write_results"), \
                     patch.object(daily, "run_game", side_effect=["failed", "ok"]) as run:
                 self.assertEqual(daily._main_inner([]), 1)
                 self.assertEqual(run.call_count, 2)
+
+    def test_results_record_each_game_completion_time_and_run_boundary(self):
+        cfg = {"scheduler": {"run_order": ["genshin", "starrail", "zzz"]}, "games": {}}
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(daily, "load_config", return_value=cfg), \
+                    patch.object(daily, "LOG_DIR", Path(td)), \
+                    patch.object(daily, "PAUSE_FILE", Path(td) / "PAUSED"), \
+                    patch.object(daily, "_automation_block_reason", return_value=""), \
+                    patch.object(daily, "_take_flag", return_value=""), \
+                    patch.object(daily, "_sync_task_time"), \
+                    patch.object(daily, "_boot_guard"), \
+                    patch.object(daily, "_log_tool_updates"), \
+                    patch.object(daily, "run_game", side_effect=["ok", "ok", "error"]), \
+                    patch.object(daily.time, "strftime", side_effect=[
+                        "2026-12-06 07:10:01", "2026-12-06 07:18:28",
+                        "2026-12-06 07:42:54", "2026-12-06 07:42:55",
+                        "2026-12-06 07:42:56"]):
+                self.assertEqual(daily._main_inner([]), 1)
+            result = json.loads((Path(td) / "last_run.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["started_at"], "2026-12-06 07:10:01")
+            self.assertEqual(result["finished_at"], "2026-12-06 07:42:56")
+            self.assertEqual(result["completed_at"], {
+                "genshin": "2026-12-06 07:18:28", "starrail": "2026-12-06 07:42:54",
+                "zzz": "2026-12-06 07:42:55"})
+            self.assertEqual(result["results"], {"genshin": "ok", "starrail": "ok", "zzz": "error"})
 
     def test_adapter_build_error_is_a_game_failure(self):
         with patch.object(daily, "_automation_block_reason", return_value=""), \

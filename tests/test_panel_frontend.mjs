@@ -200,3 +200,35 @@ test('failed password save retains the new draft instead of claiming it was save
   assert.match(fixture.visibleText(), /本次新密码尚未保存/);
   assert.ok(!fixture.messages.join('\n').includes('密码已更新并保存'));
 });
+
+test('overview shows each game result, time and safe failure explanation', async () => {
+  const overview = source.match(/  async function pageOverview\(v\) \{[\s\S]*?\n  \}/)[0];
+  const gameBadge = source.match(/  function gameBadge\(last\) \{[\s\S]*?\n  \}/)[0];
+  const node = (tag = '', cls = '', text = '') => ({
+    tag, className: cls, textContent: text, children: [],
+    appendChild(child) {this.children.push(child); return child;},
+  });
+  const fixture = {
+    games: [
+      {key: 'genshin', name: '原神', enabled: true, last: {ok: true, status: 'ok', at: '2026-12-06 07:18:28'}},
+      {key: 'starrail', name: '崩铁', enabled: true, last: {ok: true, status: 'ok', at: '2026-12-06 07:42:54'}},
+      {key: 'zzz', name: '绝区零', enabled: true, last: {ok: false, status: 'error', at: '2026-12-06 07:42:55', reason: '显示设置备份未完成恢复，自动工具未启动。'}},
+    ], tools: [],
+  };
+  const page = vm.runInNewContext(gameBadge + '\n' + overview + '\npageOverview', {
+    S: {}, clear() {}, el: node, $: () => node(), loginNotice() {},
+    getJSON: async () => fixture, card: text => node('section', '', text),
+    badge: (text, cls) => node('span', cls, text), hint: text => node('p', '', text),
+    switchBox: () => node(), buttons: () => node(), updateJobLine() {},
+    loadUpdates: async () => ({tools: []}),
+    setInterval: () => 1, document: {body: {contains: () => true}},
+  });
+  const view = node();
+  await page(view);
+  const nodes = current => [current, ...current.children.flatMap(nodes)];
+  const all = nodes(view), text = all.map(item => item.textContent).join('\n');
+  assert.equal(all.filter(item => item.textContent === '成功').length, 2);
+  assert.equal(all.filter(item => item.textContent === '失败').length, 1);
+  for (const game of fixture.games) assert.ok(text.includes(game.last.at));
+  assert.match(text, /显示设置备份未完成恢复，自动工具未启动/);
+});
