@@ -611,23 +611,31 @@ def run_now(payload):
 
 # --------------------------------------------------------------------------- 工具
 def updates_get(force=False):
-    """三个上游程序的版本对比（带 30 分钟缓存；网络不通不影响页面）。"""
+    """Read cached versions and request refresh in the background."""
     try:
-        rows = tm.updates(force=force)
+        rows = tm.updates_snapshot(force=force)
+        checking = tm.updates_checking()
+        if not checking:
+            # A quick background request can finish between the first snapshot
+            # and this flag. Read its published cache before telling the UI to
+            # stop polling.
+            rows = tm.updates_snapshot()
+            checking = tm.updates_checking()
     except Exception as e:  # noqa: BLE001
-        return {"tools": [], "error": "%s: %s" % (type(e).__name__, e)}
+        return {"tools": [], "error": "%s: %s" % (type(e).__name__, e), "checking": False}
     out = []
     for r in rows:
         label, game = TOOL_LABELS.get(r["key"], (r["key"], ""))
         r = dict(r)
         r.update({"label": label, "game": game})
         out.append(r)
-    return {"tools": out, "error": ""}
+    return {"tools": out, "error": "", "checking": checking}
 
 
 def tools_get():
     st = tm.status()
-    upd = {r["key"]: r for r in updates_get().get("tools") or []}
+    update = updates_get()
+    upd = {r["key"]: r for r in update.get("tools") or []}
     rows = []
     for key, meta in tm.TOOLS.items():
         label, game = TOOL_LABELS.get(key, (key, ""))
@@ -642,7 +650,23 @@ def tools_get():
                      "has_update": u.get("has_update"),
                      "check_error": u.get("error") or "",
                      "readiness": (st.get("readiness") or {}).get(key) or tm.readiness(key)})
-    return {"tools": rows, "state": st}
+    return {"tools": rows, "state": st, "checking": update.get("checking", False)}
+
+
+def tools_state():
+    """Progress polling never performs network or interpreter checks."""
+    return {"state": tm.install_state(), "checking": tm.updates_checking()}
+
+
+def app_update_open():
+    import app_update
+    with JOB_LOCK:
+        daily_running = JOB["running"]
+    _RUN_CACHE["ts"] = 0
+    if (daily_running or tm.install_state().get("running") or _running_procs()
+            or any(tm.tool_running(key) for key in tm.TOOLS)):
+        return {"ok": False, "error": "请先退出游戏和上游工具，并等当前任务结束，再安装本项目更新；下载好的安装包会保留"}
+    return app_update.open_installer()
 
 
 def tools_install(payload):
@@ -889,8 +913,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(logs_list())
         if path == "/api/tools":
             return self._json(tools_get())
+        if path == "/api/tools/state":
+            return self._json(tools_state())
         if path == "/api/updates":
             return self._json(updates_get(force=qs.get("force") in ("1", "true", "yes")))
+        if path in ("/api/app-update", "/api/app-update/state"):
+            import app_update
+            if path.endswith("/state"):
+                return self._json(app_update.get_state())
+            return self._json(app_update.get_status(force=qs.get("force") in ("1", "true", "yes")))
         if path == "/api/options":
             return self._json(OPT.payload())
         if path == "/api/guide":
@@ -951,6 +982,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(tools_install(body))
             if path == "/api/tools/launch":
                 return self._json(tools_launch(body))
+            if path == "/api/app-update/download":
+                import app_update
+                return self._json(app_update.start_download())
+            if path == "/api/app-update/open":
+                return self._json(app_update_open())
             if path == "/api/genshin":
                 return self._json(genshin_save(body))
             if path == "/api/accounts":

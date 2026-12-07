@@ -14,6 +14,14 @@ from adapters import bettergi, starrail, zzz
 
 
 class BetterGIRegressionTests(unittest.TestCase):
+    def setUp(self):
+        # _run_one_dragon can start its watcher even when engine launch/wait are
+        # mocked. Never let adapter tests discover or resize a real game window.
+        self.window_guard = Mock()
+        watcher = patch.object(bettergi.win_guard, "watch_async", return_value=self.window_guard)
+        watcher.start()
+        self.addCleanup(watcher.stop)
+
     def test_risk_during_engine_wait_stops_engine_without_waiting_for_exit(self):
         helper = SimpleNamespace(automation_block_reason=Mock(return_value="account risk"))
         adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])
@@ -136,6 +144,7 @@ class BetterGIRegressionTests(unittest.TestCase):
                 patch.object(adapter, "_wait_exit", return_value=True) as wait:
             adapter._run_one_dragon({"name": "domain"}, 3600, 0)
             self.assertEqual(wait.call_args.kwargs["timeout_s"], 10)
+            self.assertIs(adapter._guard, self.window_guard)
 
     def test_expired_budget_never_launches_another_attempt(self):
         adapter = bettergi.BetterGIAdapter({}, [{"name": "domain"}])

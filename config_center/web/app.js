@@ -16,6 +16,11 @@
     logTimer: null,
     jobTimer: null,
     toolsTimer: null,
+    toolState: null,
+    toolStarting: false,
+    appUpdate: null,
+    appUpdateTimer: null,
+    appUpdateStarting: false,
     treeCache: {},
     gs: null,
     ours: null,
@@ -801,6 +806,7 @@
     if (S.logTimer) { clearInterval(S.logTimer); S.logTimer = null; }
     if (S.jobTimer) { clearInterval(S.jobTimer); S.jobTimer = null; }
     if (S.toolsTimer) { clearInterval(S.toolsTimer); S.toolsTimer = null; }
+    if (S.appUpdateTimer) { clearInterval(S.appUpdateTimer); S.appUpdateTimer = null; }
     var v = $('#view');
     clear(v);
     v.appendChild(skeleton());
@@ -1003,15 +1009,7 @@
     tools.appendChild(state);
     v.appendChild(tools);
     updateToolState(st.install_state);
-    if (st.install_state.running) {
-      S.toolsTimer = setInterval(async function () {
-        try {
-          var current = await getJSON('/tools');
-          updateToolState(current.state);
-          if (!current.state.running) { clearInterval(S.toolsTimer); S.toolsTimer = null; if (S.page === 'setup') render(); }
-        } catch (error) { /* A transient poll failure leaves the install running. */ }
-      }, 2000);
-    }
+    startToolPolling(st.install_state);
 
     var finish = card('03 · 登录一次，再安排日程', '先在官方游戏里完成首次登录和安全验证，然后在上游工具里选好队伍与每日任务。');
     st.games.filter(function (game) { return game.enabled; }).forEach(function (game) {
@@ -2153,12 +2151,15 @@
   /* ------------------------------------------------------------------ 工具 */
   async function pageTools(v) {
     clear(v);
+    await pageAppUpdate(v);
     var src = null;
     try { src = await getJSON('/sources'); } catch (e) { src = null; }
     var t = await getJSON('/tools');
+    var checking = !!t.checking;
     var up = {};
     try {
       var u = await loadUpdates(false);
+      checking = checking || !!u.checking;
       ((u && u.tools) || []).forEach(function (r) { up[r.key] = r; });
     } catch (e) { /* 忽略 */ }
     var c = card('三个上游程序', '从官方 GitHub Release 下载（只用官方发布包，不复制别人的代码）。' +
@@ -2166,6 +2167,7 @@
     var upBar = el('div', 'btnrow');
     upBar.appendChild(el('button', 'btn sm', '检查更新'));
     upBar.lastChild.type = 'button';
+    upBar.lastChild.dataset.toolAction = 'check';
     upBar.lastChild.onclick = async function () {
       var self = this;
       self.disabled = true;
@@ -2174,7 +2176,7 @@
       self.disabled = false;
       self.textContent = '检查更新';
       if (r && r.error) toast('检查失败：' + r.error, 'err');
-      else toast('已刷新', 'ok');
+      else toast(r.checking ? '正在检查版本，可以继续使用配置中心' : '已刷新版本', 'ok');
       render();
     };
     if (S.updates && S.updates.error) upBar.appendChild(el('span', 'hint', '　检查失败：' + S.updates.error));
@@ -2201,10 +2203,13 @@
       var b = el('div', 'btnrow mt8');
       var ib = el('button', 'btn sm', !readiness.ready && x.installed ? '修复运行环境' : (x.installed ? (ur.has_update ? '更新到最新' : '重新下载') : '下载安装'));
       ib.type = 'button';
+      ib.dataset.toolAction = 'install';
       ib.onclick = function () { installTool(x.key, ib); };
       b.appendChild(ib);
       var lb = el('button', 'btn sm ghost', '单独启动');
       lb.type = 'button';
+      lb.dataset.toolAction = 'launch';
+      lb.dataset.toolReady = readiness.ready ? 'true' : 'false';
       lb.disabled = !readiness.ready;
       lb.onclick = function () { launchTool(x.key); };
       b.appendChild(lb);
@@ -2309,43 +2314,101 @@
       v.appendChild(sc);
     }
 
-    S.toolsTimer = setInterval(async function () {
-      try {
-        var r = await getJSON('/tools');
-        updateToolState(r.state);
-        if (!r.state.running) { clearInterval(S.toolsTimer); S.toolsTimer = null; }
-      } catch (e) { /* 忽略 */ }
-    }, 2500);
+    startToolPolling(Object.assign({}, t.state, {checking: checking}));
   }
 
   function updateToolState(st) {
+    if (!st) return;
+    S.toolState = st;
+    document.querySelectorAll('[data-tool-action]').forEach(function (button) {
+      button.disabled = !!st.running || !!S.toolStarting || button.dataset.toolReady === 'false' ||
+        (button.dataset.toolAction === 'check' && !!st.checking);
+    });
     var line = $('#toolState');
-    if (!line || !st) return;
+    if (!line) return;
     if (st.running) {
       line.textContent = '正在处理：' + (st.tool || '') + ' ' + (st.phase || '') +
         (st.percent ? '（' + st.percent + '%）' : '');
+    } else if (String(st.phase || '').indexOf('失败') === 0) {
+      line.textContent = st.phase + (st.checking ? '；版本检查仍在继续。' : '');
+    } else if (st.checking) {
+      line.textContent = '正在检查上游版本，可以继续使用其他页面…';
     } else {
       line.textContent = st.phase ? ('上次：' + st.phase) : '';
     }
   }
 
+  function startToolPolling(st) {
+    updateToolState(st);
+    if (!st || (!st.running && !st.checking) || S.toolsTimer) return;
+    var busy = false;
+    var installing = !!st.running;
+    var timer = setInterval(async function () {
+      if (busy || S.toolsTimer !== timer) return;
+      busy = true;
+      try {
+        var result = await getJSON('/tools/state');
+        if (S.toolsTimer !== timer) return;
+        var current = Object.assign({}, result.state, {checking: !!result.checking});
+        var installFinished = installing && !current.running;
+        installing = !!current.running;
+        updateToolState(current);
+        if (installFinished) {
+          S.updates = null;
+          var failed = String(current.phase || '').indexOf('失败') === 0;
+          toast(failed ? current.phase : '工具准备完成，版本和运行环境已刷新', failed ? 'err' : 'ok');
+          if (S.page === 'tools' || S.page === 'setup') {
+            clearInterval(timer);
+            S.toolsTimer = null;
+            await render();
+            return;
+          }
+        }
+        if (!current.running && !current.checking) {
+          clearInterval(timer);
+          S.toolsTimer = null;
+          S.updates = null;
+          if (!installFinished) toast('上游版本检查已完成', 'ok');
+          if (S.page === 'tools' || S.page === 'setup') await render();
+        }
+      } catch (error) {
+        if (S.toolsTimer === timer) {
+          var line = $('#toolState');
+          if (line) line.textContent = '暂时读取不到下载进度，正在重试；请勿重复点击更新。';
+        }
+      } finally { busy = false; }
+    }, 1500);
+    S.toolsTimer = timer;
+  }
+
   async function installTool(key, btn) {
+    if (S.toolStarting || (S.toolState && S.toolState.running)) {
+      toast('已有工具正在准备，请等待完成后再操作', 'warn');
+      return;
+    }
     var old = btn.textContent;
+    S.toolStarting = true;
     btn.disabled = true;
     btn.textContent = '开始…';
-    var r = await postJSON('/tools/install', { key: key });
-    btn.disabled = false;
-    btn.textContent = old;
-    if (fail(r)) return;
-    toast(r.msg || '已开始下载', 'ok');
-    if (!S.toolsTimer) {
-      S.toolsTimer = setInterval(async function () {
-        try {
-          var t = await getJSON('/tools');
-          updateToolState(t.state);
-          if (!t.state.running) { clearInterval(S.toolsTimer); S.toolsTimer = null; }
-        } catch (e) { /* 忽略 */ }
-      }, 2500);
+    updateToolState(S.toolState || {running: false});
+    try {
+      var r = await postJSON('/tools/install', { key: key });
+      if (fail(r)) return;
+      toast(r.msg || '已开始下载', 'ok');
+      startToolPolling({running: true, tool: key, phase: '准备中', percent: 0});
+    } catch (error) {
+      toast('未能确认更新请求：' + String(error.message || error), 'err');
+      try {
+        var observed = await getJSON('/tools/state');
+        var actual = Object.assign({}, observed.state, {checking: !!observed.checking});
+        updateToolState(actual);
+        startToolPolling(actual);
+      } catch (stateError) { /* Keep the original error visible and allow a later retry. */ }
+    } finally {
+      S.toolStarting = false;
+      btn.textContent = old;
+      btn.disabled = !!(S.toolState && S.toolState.running);
+      updateToolState(S.toolState || {running: false});
     }
   }
 
@@ -2353,6 +2416,138 @@
     var r = await postJSON('/tools/launch', { key: key });
     if (fail(r)) return;
     toast(r.msg || '已启动', 'ok');
+  }
+
+  async function pageAppUpdate(v) {
+    var section = card('本项目更新', '更新 HoYoDaily 配置中心和每日调度程序。下载完成后，由你点击安装并完成安装向导。');
+    var body = el('div');
+    body.id = 'appUpdateCard';
+    body.setAttribute('aria-live', 'polite');
+    body.appendChild(hint('正在读取本项目版本…'));
+    section.appendChild(body);
+    v.appendChild(section);
+    try {
+      var state = await getJSON('/app-update');
+      updateAppUpdate(state);
+      startAppUpdatePolling(state);
+    } catch (error) {
+      updateAppUpdate({phase: 'error', message: '读取更新失败：' + String(error.message || error)});
+    }
+  }
+
+  function updateAppUpdate(st) {
+    S.appUpdate = st;
+    var body = $('#appUpdateCard');
+    if (!body || !st) return;
+    clear(body);
+    body.appendChild(el('div', 'hint', '当前 ' + (st.current || '未记录') + ' · 最新 ' + (st.latest || (st.checking ? '检查中' : '暂不可用'))));
+    var message = st.message || (st.checking ? '正在检查新版…' : (st.has_update ? '有新版可以下载' : ''));
+    var status = el('div', 'hint mt8', message);
+    status.id = 'appUpdateMessage';
+    body.appendChild(status);
+    if (st.summary && st.has_update) body.appendChild(el('div', 'hint mt8', String(st.summary).slice(0, 1000)));
+    if (st.running && st.phase === 'downloading') {
+      var progress = el('progress', 'mt8');
+      progress.max = 100;
+      progress.value = Math.max(0, Math.min(100, Number(st.progress) || 0));
+      progress.setAttribute('aria-label', '本项目新版下载进度');
+      body.appendChild(progress);
+    }
+    var row = el('div', 'btnrow mt8');
+    var busy = !!st.checking || !!st.running || !!S.appUpdateStarting;
+    var check = el('button', 'btn sm ghost', st.checking ? '检查中…' : '检查本项目更新');
+    check.type = 'button';
+    check.disabled = busy;
+    check.onclick = async function () {
+      check.disabled = true;
+      try {
+        var state = await getJSON('/app-update?force=1');
+        updateAppUpdate(state);
+        startAppUpdatePolling(state);
+      } catch (error) { toast('检查更新失败：' + String(error.message || error), 'err'); }
+      finally { check.disabled = false; }
+    };
+    row.appendChild(check);
+    var download = el('button', 'btn sm', st.phase === 'downloading' ? '正在下载安装包…' : '下载新版');
+    download.type = 'button';
+    download.disabled = busy || !st.can_download;
+    download.onclick = function () { return appUpdateAction('download', download); };
+    row.appendChild(download);
+    if (st.download_ready || st.can_install) {
+      var install = el('button', 'btn sm primary', '安装新版');
+      install.type = 'button';
+      install.disabled = busy || !st.can_install;
+      install.onclick = function () { return appUpdateAction('open', install); };
+      row.appendChild(install);
+    }
+    row.appendChild(extLink('https://github.com/Cyrus0719/hoyo-daily-3in1/releases/latest', '查看发布说明'));
+    body.appendChild(row);
+    if (st.download_ready && st.installation_kind === 'source') {
+      body.appendChild(hint('当前从源码目录运行；安装向导中可以选择安装位置。'));
+    } else if (st.download_ready && st.updates_in_place) {
+      body.appendChild(hint('安装向导将使用当前安装位置，保留账号与任务配置。'));
+    }
+  }
+
+  function startAppUpdatePolling(st) {
+    if (!st || (!st.checking && !st.running) || S.appUpdateTimer) return;
+    var busy = false;
+    var timer = setInterval(async function () {
+      if (busy || S.appUpdateTimer !== timer) return;
+      busy = true;
+      try {
+        var current = await getJSON('/app-update/state');
+        if (S.appUpdateTimer !== timer) return;
+        updateAppUpdate(current);
+        if (!current.checking && !current.running) {
+          clearInterval(timer);
+          S.appUpdateTimer = null;
+        }
+      } catch (error) {
+        if (S.appUpdateTimer === timer) {
+          var message = $('#appUpdateMessage');
+          if (message) message.textContent = '暂时读取不到本项目更新进度，正在重试。';
+        }
+      }
+      finally { busy = false; }
+    }, 1500);
+    S.appUpdateTimer = timer;
+  }
+
+  async function appUpdateAction(action, btn) {
+    if (S.appUpdateStarting) return;
+    if (action === 'open' && S.pending.size) {
+      toast('请先保存页面中的修改，再打开安装向导', 'warn');
+      return;
+    }
+    if (!S.appUpdate || !(action === 'download' ? S.appUpdate.can_download : S.appUpdate.can_install)) return;
+    S.appUpdateStarting = true;
+    btn.disabled = true;
+    try {
+      var result = await postJSON('/app-update/' + action, {});
+      if (fail(result)) return;
+      toast(result.msg || (action === 'download' ? '开始下载新版' : '已打开安装向导'), 'ok');
+      var pending = Object.assign({}, S.appUpdate, {phase: action === 'download' ? 'downloading' : 'opened',
+        checking: false, running: action === 'download', can_download: false, can_install: false,
+        message: result.msg || ''});
+      updateAppUpdate(pending);
+      startAppUpdatePolling(pending);
+      var current = await getJSON('/app-update/state');
+      updateAppUpdate(current);
+      startAppUpdatePolling(current);
+    } catch (error) {
+      toast('未能确认更新操作：' + String(error.message || error), 'err');
+      try {
+        var actual = await getJSON('/app-update/state');
+        updateAppUpdate(actual);
+        startAppUpdatePolling(actual);
+      } catch (stateError) { /* Keep the original error visible and allow a later retry. */ }
+    }
+    finally {
+      S.appUpdateStarting = false;
+      btn.disabled = false;
+      if (S.appUpdate) updateAppUpdate(S.appUpdate);
+    }
   }
 
   /* ------------------------------------------------------------------ 全部配置 */

@@ -8,7 +8,7 @@
 """
 import hashlib, json, os, re, shutil, stat, subprocess, tempfile, threading, time, tomllib, urllib.request, zipfile
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 BASE = Path(__file__).resolve().parent
 DL_DIR = BASE / "downloads"
@@ -639,6 +639,24 @@ def prepare_onedragon(root=None):
     _log("一条龙独立运行环境与识别模型已准备完成")
 
 
+def _asset_release_tag(repo: str, url: str, filename: str) -> str:
+    """Identify the selected official release, never a later /latest response."""
+    try:
+        parsed = urlsplit(url)
+        prefix = "/%s/releases/download/" % repo
+        if (parsed.scheme != "https" or parsed.netloc.lower() != "github.com"
+                or parsed.query or parsed.fragment or not parsed.path.lower().startswith(prefix.lower())):
+            return ""
+        encoded_tag, separator, encoded_name = parsed.path[len(prefix):].rpartition("/")
+        tag = unquote(encoded_tag, errors="strict")
+        if (not separator or not tag or unquote(encoded_name, errors="strict") != filename
+                or any(ord(char) <= 32 or ord(char) == 127 for char in tag)):
+            return ""
+        return tag
+    except (UnicodeError, ValueError):
+        return ""
+
+
 def install_one(key: str, proxy: str = "", token: str = ""):
     info = TOOLS[key]
     if tool_running(key):
@@ -648,6 +666,9 @@ def install_one(key: str, proxy: str = "", token: str = ""):
     _log("找到 %s（%.0f MB）" % (name, size / 1048576))
     if Path(name).name != name or "/" in name or "\\" in name or ":" in name:
         raise ValueError("发布资源文件名不合法")
+    selected_tag = _asset_release_tag(info["repo"], url, name)
+    if info.get("tag") and selected_tag != info["tag"]:
+        raise RuntimeError("发布资源无法确认为指定固定版本，现有安装未修改")
     archive = DL_DIR / name
     if archive.exists() and archive.stat().st_size == size:
         _log("已存在同名完整安装包，跳过下载")
@@ -671,21 +692,20 @@ def install_one(key: str, proxy: str = "", token: str = ""):
             expected=expected, prepare=prepare_stage)
     _READINESS_CACHE.pop(str((BASE / info["target"]).resolve()), None)
     try:  # 记下这次装的是哪个 release，下次好比对（上游自己不一定写版本号）
-        tag = info.get("tag") or latest_tag(info["repo"], proxy, token)
-        if tag:
-            (BASE / info["target"] / ".installed_version").write_text(tag + "\n", encoding="utf-8")
+        if selected_tag:
+            (BASE / info["target"] / ".installed_version").write_text(selected_tag + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
     _log("完成：%s" % info["desc"])
 
 
 def _install_claimed(keys, proxy: str = "", token: str = ""):
-    STATE.update({"running": True, "done": [], "percent": 0, "phase": "准备中", "log": []})
+    _reset_install_state(keys)
     try:
         for k in keys:
             if k not in TOOLS:
                 continue
-            STATE["tool"] = k
+            STATE.update({"tool": k, "phase": "准备中", "percent": 0})
             _log("=== 开始安装 %s ===" % TOOLS[k]["desc"])
             install_one(k, proxy, token)
             STATE["done"].append(k)
@@ -708,14 +728,26 @@ def install(keys, proxy: str = "", token: str = ""):
 def start_install(keys):
     if not INSTALL_LOCK.acquire(blocking=False):
         return False
-    STATE["running"] = True
+    _reset_install_state(keys)
     try:
         threading.Thread(target=_install_claimed, args=(keys,), daemon=True).start()
     except Exception:
-        STATE["running"] = False
+        STATE.update({"running": False, "phase": "启动失败，请重试"})
         INSTALL_LOCK.release()
         raise
     return True
+
+
+def _reset_install_state(keys):
+    STATE.update({"running": True, "tool": next(iter(keys), ""), "phase": "准备中",
+                  "percent": 0, "msg": "", "done": [], "log": [], "source": ""})
+
+
+def install_state():
+    """Progress polling must never wait for a runtime probe or a release query."""
+    return {"running": STATE["running"], "tool": STATE["tool"], "phase": STATE["phase"],
+            "percent": STATE["percent"], "done": list(STATE["done"]),
+            "log": list(STATE["log"][-40:])}
 
 
 def _installed(info):
@@ -724,8 +756,7 @@ def _installed(info):
 
 
 def status():
-    return {"running": STATE["running"], "tool": STATE["tool"], "phase": STATE["phase"],
-            "percent": STATE["percent"], "done": STATE["done"], "log": STATE["log"][-40:],
+    return {**install_state(),
             "installed": {k: _installed(v) for k, v in TOOLS.items()},
             "readiness": {key: readiness(key) for key in TOOLS}}
 
@@ -775,31 +806,68 @@ def latest_tag(repo: str, proxy: str = "", token: str = "") -> str:
 
 
 _UPD = {"t": 0.0, "data": None}
+_UPD_LOCK = threading.Lock()
+
+
+def _local_update_rows(remote=None):
+    """Cache remote facts only; installed tools may change between page visits."""
+    rows = remote if remote is not None else [{"key": key, "desc": info["desc"],
+        "latest": "", "error": ""} for key, info in TOOLS.items()]
+    out = []
+    for cached in rows:
+        item = dict(cached)
+        key = item["key"]
+        cur, tag = installed_version(key), item.get("latest") or ""
+        item.update(installed=cur, installed_ok=_installed(TOOLS[key]),
+                    has_update=(_norm_ver(tag) != _norm_ver(cur)) if tag and cur else None)
+        out.append(item)
+    return out
+
+
+def _refresh_updates(proxy="", token=""):
+    """Called only after claiming _UPD_LOCK; always release it on failure."""
+    try:
+        out = []
+        token = token or default_token()
+        for key, info in TOOLS.items():
+            item = {"key": key, "desc": info["desc"], "latest": "", "error": ""}
+            try:
+                item["latest"] = latest_tag(info["repo"], proxy, token)
+            except Exception as exc:  # noqa: BLE001
+                item["error"] = "查询失败：%s" % str(exc)[:120]
+            out.append(item)
+        _UPD.update({"t": time.time(), "data": out})
+    finally:
+        _UPD_LOCK.release()
+
+
+def updates_checking():
+    return _UPD_LOCK.locked()
+
+
+def updates_snapshot(force=False, ttl=1800, proxy="", token=""):
+    """Return immediately, refreshing official metadata once in the background."""
+    if force or _UPD["data"] is None or time.time() - _UPD["t"] >= ttl:
+        if _UPD_LOCK.acquire(blocking=False):
+            try:
+                threading.Thread(target=_refresh_updates, args=(proxy, token), daemon=True).start()
+            except Exception as exc:
+                _UPD_LOCK.release()
+                raise RuntimeError("版本检查无法启动，请稍后重试") from exc
+    return _local_update_rows(_UPD["data"])
 
 
 def updates(proxy: str = "", token: str = "", force: bool = False, ttl: int = 1800):
     """检查三个上游工具是否有新版。缓存 30 分钟（GitHub 匿名 API 每小时 60 次）。"""
     now = time.time()
     if not force and _UPD["data"] is not None and now - _UPD["t"] < ttl:
-        return _UPD["data"]
-    out = []
-    token = token or default_token()
-    for key, info in TOOLS.items():
-        cur = installed_version(key)
-        item = {"key": key, "desc": info["desc"], "installed": cur, "latest": "",
-                "has_update": None, "error": "", "installed_ok": _installed(info)}
-        try:
-            tag = latest_tag(info["repo"], proxy, token)
-            item["latest"] = tag
-            if tag and cur:
-                item["has_update"] = _norm_ver(tag) != _norm_ver(cur)
-            else:
-                item["has_update"] = None      # 版本未知就别瞎说"有新版"
-        except Exception as e:  # noqa: BLE001
-            item["error"] = "查询失败：%s" % str(e)[:120]
-        out.append(item)
-    _UPD.update({"t": now, "data": out})
-    return out
+        return _local_update_rows(_UPD["data"])
+    if not _UPD_LOCK.acquire(blocking=False):
+        if _UPD["data"] is not None:
+            return _local_update_rows(_UPD["data"])
+        raise RuntimeError("版本检查正在进行，请稍后刷新")
+    _refresh_updates(proxy, token)
+    return _local_update_rows(_UPD["data"])
 
 
 def _norm_ver(v: str) -> str:

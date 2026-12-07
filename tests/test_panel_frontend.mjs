@@ -232,3 +232,192 @@ test('overview shows each game result, time and safe failure explanation', async
   for (const game of fixture.games) assert.ok(text.includes(game.last.at));
   assert.match(text, /显示设置备份未完成恢复，自动工具未启动/);
 });
+
+const installSnippet = source.match(/  async function installTool\(key, btn\) \{[\s\S]*?\n  \}/)[0];
+
+test('failed update request restores the button and visibly explains the error', async () => {
+  const messages = [], button = {textContent: '更新到最新', disabled: false};
+  const install = vm.runInNewContext(installSnippet + '\ninstallTool', {
+    S: {}, postJSON: async () => {throw new Error('Synthetic connection failure');},
+    toast: message => messages.push(message), fail: () => false,
+    updateToolState() {}, startToolPolling() {},
+  });
+  await install('march7th', button);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, '更新到最新');
+  assert.match(messages.join('\n'), /Synthetic connection failure/);
+});
+
+test('a lost install response reconciles progress without submitting the update twice', async () => {
+  const requests = [], polling = [], messages = [], state = {};
+  const button = {textContent: '更新到最新', disabled: false};
+  const install = vm.runInNewContext(installSnippet + '\ninstallTool', {
+    S: state, postJSON: async path => {requests.push('POST ' + path); throw new Error('Synthetic lost response');},
+    getJSON: async path => {requests.push('GET ' + path); return {state: {running: true, phase: '下载中'}, checking: false};},
+    toast: message => messages.push(message), fail: () => false,
+    updateToolState: value => {state.toolState = value;}, startToolPolling: value => polling.push(value),
+  });
+  await install('march7th', button);
+  assert.deepEqual(requests, ['POST /tools/install', 'GET /tools/state']);
+  assert.equal(state.toolState.running, true);
+  assert.equal(button.disabled, true);
+  assert.equal(polling.length, 1);
+  assert.match(messages.join('\n'), /Synthetic lost response/);
+});
+
+test('tool progress polls one fast request at a time and refreshes cards once after completion', async () => {
+  const match = source.match(/  function startToolPolling\(st\) \{[\s\S]*?\n  \}/);
+  assert.ok(match, 'tool installation needs a shared single-flight progress watcher');
+  const requests = [], messages = [], updates = [];
+  const state = {page: 'tools', toolsTimer: null, updates: {tools: ['old-version']}};
+  let tick, resolveRequest, rendered = 0, cleared = 0;
+  const start = vm.runInNewContext(match[0] + '\nstartToolPolling', {
+    S: state,
+    getJSON: path => {requests.push(path); return new Promise(resolve => {resolveRequest = resolve;});},
+    updateToolState: value => updates.push(value),
+    toast: message => messages.push(message),
+    setInterval: callback => {tick = callback; return 71;},
+    clearInterval: id => {assert.equal(id, 71); cleared++;},
+    render: async () => {rendered++;},
+  });
+  start({running: true, phase: '下载中'});
+  const first = tick();
+  await tick();
+  assert.deepEqual(requests, ['/tools/state']);
+  resolveRequest({state: {running: false, phase: '全部完成', done: ['march7th']}});
+  await first;
+  await tick();
+  assert.equal(rendered, 1);
+  assert.equal(cleared, 1);
+  assert.equal(state.updates, null);
+  assert.equal(state.toolsTimer, null);
+  assert.match(messages.join('\n'), /完成/);
+});
+
+test('version checking polls the fast state endpoint without claiming an installation', async () => {
+  const snippet = source.match(/  function startToolPolling\(st\) \{[\s\S]*?\n  \}/)[0];
+  const state = {page: 'tools', toolsTimer: null, updates: {tools: []}}, messages = [];
+  let tick, rendered = 0;
+  const start = vm.runInNewContext(snippet + '\nstartToolPolling', {
+    S: state, updateToolState() {},
+    setInterval: callback => {tick = callback; return 4;}, clearInterval() {},
+    getJSON: async path => {assert.equal(path, '/tools/state'); return {state: {running: false, phase: '全部完成'}, checking: false};},
+    render: async () => {rendered++;}, toast: message => messages.push(message),
+  });
+  start({running: false, checking: true});
+  await tick();
+  assert.equal(rendered, 1);
+  assert.match(messages.join('\n'), /版本检查/);
+  assert.doesNotMatch(messages.join('\n'), /工具准备完成/);
+});
+
+test('an installation failure is immediately visible while version checking continues', async () => {
+  const snippets = ['updateToolState', 'startToolPolling'].map(name => source.match(new RegExp('  function ' + name + '\\([^]*?\\n  \\}'))[0]);
+  const state = {page: 'tools', toolsTimer: null}, line = {textContent: ''}, messages = [];
+  let tick, renders = 0;
+  const start = vm.runInNewContext(snippets.join('\n') + '\nstartToolPolling', {
+    S: state, document: {querySelectorAll: () => []}, $: () => line,
+    setInterval: callback => {tick = callback; return 9;}, clearInterval() {},
+    getJSON: async () => ({state: {running: false, phase: '失败：Synthetic extraction failure'}, checking: true}),
+    render: async () => {renders++;}, toast: message => messages.push(message),
+  });
+  start({running: true, checking: true});
+  await tick();
+  assert.match(line.textContent, /Synthetic extraction failure/);
+  assert.match(messages.join('\n'), /Synthetic extraction failure/);
+  assert.equal(renders, 1);
+});
+
+test('application updates require separate explicit download and installer actions', async () => {
+  const match = source.match(/  async function appUpdateAction\(action, btn\) \{[\s\S]*?\n  \}/);
+  assert.ok(match, 'the project updater needs explicit actions');
+  const requests = [], button = {disabled: false}, messages = [];
+  const state = {appUpdate: {can_download: true, can_install: false}, pending: new Map()};
+  const perform = vm.runInNewContext(match[0] + '\nappUpdateAction', {
+    S: state, updateAppUpdate: value => {state.appUpdate = value;}, startAppUpdatePolling() {},
+    postJSON: async path => {requests.push(path); return {ok: true, msg: 'accepted'};},
+    getJSON: async () => ({phase: 'ready', download_ready: true, can_download: false, can_install: true}),
+    fail: response => response?.ok === false, toast: message => messages.push(message),
+  });
+  assert.equal(requests.length, 0);
+  await perform('download', button);
+  assert.deepEqual(requests, ['/app-update/download']);
+  assert.equal(button.disabled, false);
+  await perform('open', button);
+  assert.deepEqual(requests, ['/app-update/download', '/app-update/open']);
+  assert.equal(button.disabled, false);
+});
+
+test('a lost project download response follows server progress without retrying or opening the installer', async () => {
+  const snippet = source.match(/  async function appUpdateAction\(action, btn\) \{[\s\S]*?\n  \}/)[0];
+  const state = {pending: new Map(), appUpdate: {can_download: true, can_install: false}};
+  const requests = [], polling = [];
+  const action = vm.runInNewContext(snippet + '\nappUpdateAction', {
+    S: state, postJSON: async path => {requests.push('POST ' + path); throw new Error('Synthetic lost response');},
+    getJSON: async path => {requests.push('GET ' + path); return {phase: 'downloading', running: true, can_download: false, can_install: false};},
+    updateAppUpdate: value => {state.appUpdate = value;}, startAppUpdatePolling: value => polling.push(value),
+    toast() {}, fail: () => false,
+  });
+  await action('download', {disabled: false});
+  assert.deepEqual(requests, ['POST /app-update/download', 'GET /app-update/state']);
+  assert.equal(state.appUpdate.running, true);
+  assert.equal(state.appUpdate.can_download, false);
+  assert.equal(polling.length, 1);
+});
+
+test('project update card checks quietly and opens installer only after its install button is clicked', async () => {
+  const names = ['pageAppUpdate', 'updateAppUpdate', 'appUpdateAction'];
+  const snippets = names.map(name => source.match(new RegExp('  (?:async )?function ' + name + '\\([^]*?\\n  \\}'))[0]);
+  const node = (tag = '', cls = '', text = '') => ({tag, className: cls, textContent: text, children: [], dataset: {},
+    appendChild(child) {this.children.push(child); return child;}, setAttribute() {}});
+  const view = node(), all = current => [current, ...current.children.flatMap(all)];
+  const posts = [], state = {pending: new Map()}, available = {phase: 'available', current: 'v1.9.2', latest: 'v1.9.3',
+    has_update: true, can_download: true, can_install: false, summary: '修复工具更新'};
+  const context = {
+    S: state, clear: n => {n.children = [];}, el: node, card: text => node('section', '', text), hint: text => node('p', '', text),
+    extLink: (url, text) => node('a', '', text), $: selector => all(view).find(n => n.id === selector.slice(1)),
+    toast() {}, fail: r => r?.ok === false, startAppUpdatePolling() {},
+    getJSON: async path => path === '/app-update' ? available : {phase: 'ready', can_download: false, can_install: true, download_ready: true},
+    postJSON: async path => {posts.push(path); return {ok: true};},
+  };
+  const page = vm.runInNewContext(snippets.join('\n') + '\npageAppUpdate', context);
+  await page(view);
+  assert.equal(posts.length, 0);
+  assert.ok(all(view).some(n => n.textContent.includes('v1.9.2')));
+  assert.ok(!all(view).some(n => n.textContent === '安装新版'));
+  await all(view).find(n => n.textContent === '下载新版').onclick();
+  assert.deepEqual(posts, ['/app-update/download']);
+  await all(view).find(n => n.textContent === '安装新版').onclick();
+  assert.deepEqual(posts, ['/app-update/download', '/app-update/open']);
+});
+
+test('unfinished page edits prevent opening the application installer', async () => {
+  const snippet = source.match(/  async function appUpdateAction\(action, btn\) \{[\s\S]*?\n  \}/)[0];
+  const messages = [], requests = [];
+  const action = vm.runInNewContext(snippet + '\nappUpdateAction', {
+    S: {appUpdate: {can_install: true}, pending: new Map([['draft', 'unsaved']])},
+    postJSON: async path => requests.push(path), toast: message => messages.push(message),
+  });
+  await action('open', {disabled: false});
+  assert.equal(requests.length, 0);
+  assert.match(messages.join('\n'), /先保存/);
+});
+
+test('legacy installations describe updating the current location rather than a source checkout', () => {
+  const snippet = source.match(/  function updateAppUpdate\(st\) \{[\s\S]*?\n  \}/)[0];
+  const node = (tag = '', cls = '', text = '') => ({tag, className: cls, textContent: text, children: [],
+    appendChild(child) {this.children.push(child); return child;}, setAttribute() {}});
+  const body = node(), nodes = current => [current, ...current.children.flatMap(nodes)];
+  const update = vm.runInNewContext(snippet + '\nupdateAppUpdate', {
+    S: {}, $: () => body, el: node, hint: text => node('p', '', text), clear: n => {n.children = [];},
+    extLink: () => node(),
+  });
+  update({phase: 'ready', download_ready: true, can_install: true, is_packaged: false,
+    installation_kind: 'legacy', updates_in_place: true});
+  const legacy = nodes(body).map(n => n.textContent).join('\n');
+  assert.doesNotMatch(legacy, /源码目录/);
+  assert.match(legacy, /当前安装位置/);
+  update({phase: 'ready', download_ready: true, can_install: true, is_packaged: false,
+    installation_kind: 'source', updates_in_place: false});
+  assert.match(nodes(body).map(n => n.textContent).join('\n'), /源码目录/);
+});
