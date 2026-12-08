@@ -14,6 +14,7 @@ from instance_lock import InstanceLock
 class DailyTests(unittest.TestCase):
     def setUp(self):
         for item in (patch("login_helper.start_sdk_observation"),
+                     patch("network_readiness.wait_for_network", return_value=(True, "ready")),
                      patch("login_helper.start_sdk_risk_watch", return_value=None)):
             item.start()
             self.addCleanup(item.stop)
@@ -165,7 +166,7 @@ class DailyTests(unittest.TestCase):
         adapter = Mock()
         adapter.wait.return_value = True
         with patch.object(daily, "_automation_block_reason", return_value=""), \
-                patch.object(daily.game_proc, "running", side_effect=[False, True]), \
+                patch.object(daily.game_proc, "running", side_effect=[False, False, True]), \
                 patch.object(daily, "build_adapter", return_value=adapter), \
                 patch.object(daily.display_mode, "snapshot_for_restore", return_value=({}, "current")), \
                 patch.object(daily.display_mode, "set_windowed"), \

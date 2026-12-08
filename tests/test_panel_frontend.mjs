@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../config_center/web/app.js', import.meta.url), 'utf8');
+test('network readiness is displayed separately from login and task failures', () => {
+  const snippet = source.match(/  function gameBadge\(last\) \{[\s\S]*?\n  \}/)[0];
+  const gameBadge = vm.runInNewContext(snippet + '\ngameBadge', {badge: (text, kind) => ({text, kind})});
+  const value = gameBadge({status: 'network', ok: false});
+  assert.match(value.text, /网络未就绪/);
+  assert.equal(value.kind, 'warn');
+});
 const readinessSnippet = source.match(/  function toolReadiness\(tool\) \{[\s\S]*?\n  \}/)[0];
 const prepareSnippet = source.match(/  async function prepareSelectedTools\(btn\) \{[\s\S]*?\n  \}/)[0];
 

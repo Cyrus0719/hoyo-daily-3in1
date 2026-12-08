@@ -27,14 +27,14 @@ class WindowsPackagePrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             names = ["app_runtime.py", "first_use.py", "schedule_helper.py", "config/daily_config.example.yaml",
-                     "app_update.py", "app_version.py",
+                     "app_update.py", "app_version.py", "network_readiness.py",
                      "installer/HoYoDailyLauncher.cs", "tests/test_app_runtime.py", ".github/workflows/checks.yml"]
             for name in names:
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("synthetic", encoding="utf-8")
             with patch.object(package.subprocess, "check_output", return_value=("\0".join(names) + "\0").encode()):
-                self.assertEqual(package.tracked_source(root), names[:6])
+                self.assertEqual(package.tracked_source(root), names[:7])
 
     def test_official_archive_checksum_failure_does_not_replace_a_cached_file(self):
         with tempfile.TemporaryDirectory() as folder:

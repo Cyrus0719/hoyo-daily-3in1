@@ -1044,6 +1044,7 @@
     if (!last) return badge('还没跑过', 'dim');
     if (last.status === 'blocked') return badge('已阻止运行', 'warn');
     if (last.status === 'busy') return badge('游戏已打开，本轮跳过', 'warn');
+    if (last.status === 'network') return badge('网络未就绪，未启动', 'warn');
     if (last.status === 'skip') return badge('已跳过', 'dim');
     return badge(last.ok ? '成功' : '失败', last.ok ? 'ok' : 'err');
   }

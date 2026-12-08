@@ -168,6 +168,21 @@ class ConfigPrivacyTests(unittest.TestCase):
             self.assertIn('未启动', runs['zzz']['reason'])
             self.assertNotIn('SyntheticSecret', json.dumps(runs))
 
+    def test_network_unavailable_is_distinct_from_credentials_or_generic_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            daily = logs / 'daily.log'
+            daily.write_text('2026-12-08 07:12:00 ERROR [genshin] 执行结束 ok=False（network）：本机代理尚未就绪\n', encoding='utf-8')
+            (logs / 'last_run.json').write_text(json.dumps({
+                'started_at': '2026-12-08 07:10:00', 'finished_at': '2026-12-08 07:12:00',
+                'completed_at': {'genshin': '2026-12-08 07:12:00'}, 'results': {'genshin': 'network'}}), encoding='utf-8')
+            with patch.object(api, 'LOG_DIR', logs), patch.object(api, 'DAILY_LOG', daily):
+                runs, _ = api._parse_daily_log()
+            self.assertEqual(runs['genshin']['status'], 'network')
+            self.assertFalse(runs['genshin']['ok'])
+            self.assertIn('代理尚未就绪', runs['genshin']['reason'])
+            self.assertIn('未启动游戏', runs['genshin']['reason'])
+
     def test_busy_result_and_unlogged_blocked_game_have_explicit_explanations(self):
         with tempfile.TemporaryDirectory() as folder:
             logs = Path(folder)

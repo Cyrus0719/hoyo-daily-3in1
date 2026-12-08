@@ -1172,8 +1172,17 @@ def _entry_button(boxes):
     return None
 
 
+def _network_error(boxes) -> str:
+    if _pick(boxes, ("网络异常", "网络连接异常", "网络连接失败", "网络错误", "网络请求超时")):
+        return "游戏提示网络连接异常，已停止登录处理；请检查网络或本机代理，没有追加密码提交。"
+    return ""
+
+
 def _has_error(boxes) -> str:
     # Never persist OCR text: it may contain an account number or form contents.
+    network = _network_error(boxes)
+    if network:
+        return network
     if _pick(boxes, ERR_WORDS):
         return "登录出现错误，请在游戏内手动检查账号、密码或网络。"
     return ""
@@ -1458,7 +1467,7 @@ def _tick_agreement(hwnd, ox: int, oy: int, boxes, shot, uniq: str = "", ocr=Non
 def _submit_login(hwnd, ox, oy, boxes, pwd_field, ocr, tag, game: str,
                   account: str = "", tries: int = 1, refill=None) -> bool:
     """Submit at most once. An unchanged frame never authorizes another request."""
-    if not password_login_allowed(game) or _handle_risk(boxes):
+    if not password_login_allowed(game) or _handle_risk(boxes) or _network_error(boxes):
         return False
     button = _find_login_button(boxes, pwd_field)
     if button is None:
@@ -1513,6 +1522,9 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
     risk = _handle_risk(boxes)
     if risk:
         return False, risk
+    network = _network_error(boxes)
+    if network:
+        return False, network
 
     # 0) 上一轮要是不小心把协议页点开了，先退出来，别在协议页上乱点
     if _is_protocol_page(boxes, width):
@@ -1540,6 +1552,9 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
     risk = _handle_risk(boxes)
     if risk:
         return False, risk
+    network = _network_error(boxes)
+    if network:
+        return False, network
     if pwd_field is None:
         return False, "没找到密码输入框（画面可能不是登录界面）"
 
@@ -1582,6 +1597,9 @@ def _try_login(hwnd, game: str, account: str, password: str, ocr: "Ocr",
     # Exactly one submission. The process-wide budget was persisted before entry.
     if _handle_risk(boxes):
         return False, gate_msg(game)
+    network = _network_error(boxes)
+    if network:
+        return False, network
     if not _submit_login(hwnd, ox, oy, boxes, pwd_field, ocr, tag, game, account=account):
         return False, "未能确认登录按钮已点击，已停止；请手动处理（不重试）"
 
@@ -1693,6 +1711,9 @@ def login_once(game: str, exe: str, tag: str = "", max_wait_s: int = 150):
         risk = _handle_risk(boxes)
         if risk:
             return False, risk
+        network = _network_error(boxes)
+        if network:
+            return False, network
         if not is_login_screen(boxes):
             return False, "当前画面不是明确的登录表单；未输入或提交密码"
         account, password = get_account(game)
@@ -1778,6 +1799,9 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             risk = _handle_risk(boxes)
             if risk:
                 return False, risk
+            network = _network_error(boxes)
+            if network:
+                return False, network
             world_clean = world_clean + 1 if _world_evidence(boxes, game) else 0
             if world_clean >= 3:
                 log.info("[session] %s 已连续确认现有登录会话，交给自动工具继续处理游戏与菜单", game)

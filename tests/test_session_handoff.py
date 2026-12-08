@@ -63,6 +63,23 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         self.stack.enter_context(patch.object(helper.subprocess, "Popen"))
         self.stack.enter_context(patch.object(game_proc, "running", return_value=False))
 
+    def test_network_error_never_turns_into_a_password_attempt_or_world_handoff(self):
+        self.ocr.run.return_value = [
+            {"text": "网络异常，请稍后重试", "score": 1},
+            {"text": "请输入密码", "score": 1},
+            {"text": "UID:111111111", "score": 1},
+        ]
+        helper.get_account.return_value = ("synthetic-account", "synthetic-password")
+        helper.try_login.return_value = (False, "unexpected password attempt")
+        with patch.object(helper, "password_login_allowed", return_value=True):
+            ok, reason = helper.ensure_session("genshin", "YuanShen.exe", launch_cmd=["synthetic-game.exe"],
+                                               login_wait_s=30, timeout_s=60)
+        self.assertFalse(ok)
+        self.assertIn("网络", reason)
+        self.assertLess(self.clock.elapsed, 20)
+        helper.get_account.assert_not_called()
+        helper.try_login.assert_not_called()
+
     def test_authenticated_wish_menu_reaches_the_real_bettergi_launch_boundary(self):
         self.ocr.run.return_value = [
             {"text": "祈愿", "score": 0.9997, "x1": 140, "y1": 32, "x2": 194, "y2": 62},

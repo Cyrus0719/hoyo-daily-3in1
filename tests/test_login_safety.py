@@ -515,5 +515,94 @@ class LoginFlowTests(unittest.TestCase):
 
 
 
+class NetworkOverlaySafetyTests(unittest.TestCase):
+    """Network overlays must stop each shared login entry before further input."""
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        folder = self.stack.enter_context(tempfile.TemporaryDirectory())
+
+        def box(text, y):
+            return {'text': text, 'score': 1, 'x1': 100, 'x2': 400, 'y1': y, 'y2': y + 30}
+
+        self.account = box('请输入账号', 100)
+        self.password = box('请输入密码', 200)
+        self.button = box('登录', 300)
+        self.form = [self.account, self.password, self.button]
+        self.overlay = [box('网络异常，请稍后重试', 30), *self.form]
+        self.ocr = Mock()
+        self.ocr.run.return_value = self.overlay
+        self.stack.enter_context(patch.object(login_helper, 'SHOT_DIR', Path(folder)))
+        self.stack.enter_context(patch.object(login_helper, 'Ocr', return_value=self.ocr))
+        self.stack.enter_context(patch.object(login_helper, 'start_sdk_observation'))
+        self.stack.enter_context(patch.object(login_helper, 'password_login_allowed', return_value=True))
+        self.stack.enter_context(patch.object(login_helper.win_guard, 'find_window',
+                                              return_value=(1, (0, 0, 1920, 1080))))
+        self.stack.enter_context(patch.object(login_helper, '_client_rect', return_value=(0, 0, 1920, 1080)))
+        self.stack.enter_context(patch.object(login_helper, '_grab', return_value=True))
+        self.stack.enter_context(patch.object(login_helper, '_handle_risk', return_value=''))
+        self.stack.enter_context(patch.object(login_helper, '_is_protocol_page', return_value=False))
+        self.stack.enter_context(patch.object(login_helper, '_can_interact', return_value=True))
+        self.stack.enter_context(patch.object(login_helper.time, 'sleep'))
+        self.credentials = self.stack.enter_context(patch.object(login_helper, 'get_account',
+            return_value=('synthetic-account', 'synthetic-password')))
+        self.reserve = self.stack.enter_context(patch.object(login_helper, '_reserve_login_attempt', return_value=''))
+        self.fill_account = self.stack.enter_context(patch.object(login_helper, '_fill_account',
+            return_value=(False, self.overlay, self.account)))
+        self.fill_password = self.stack.enter_context(patch.object(login_helper, '_fill_password',
+            return_value=(False, self.overlay)))
+        self.click = self.stack.enter_context(patch.object(login_helper, '_click_window', return_value=True))
+
+    def test_login_once_network_overlay_never_loads_credentials_or_calls_password_helper(self):
+        with patch.object(login_helper, 'try_login', return_value=(False, 'unexpected password path')) as password:
+            ok, reason = login_helper.login_once('zzz', 'ZenlessZoneZero.exe')
+        self.assertFalse(ok)
+        self.assertIn('网络', reason)
+        self.credentials.assert_not_called()
+        password.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_fresh_password_form_network_overlay_never_reserves_or_fills(self):
+        ok, reason = login_helper._try_login(1, 'genshin', 'synthetic-account', 'synthetic-password', self.ocr)
+        self.assertFalse(ok)
+        self.assertIn('网络', reason)
+        self.reserve.assert_not_called()
+        self.fill_account.assert_not_called()
+        self.fill_password.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_network_overlay_after_switching_to_password_tab_stops_before_credentials(self):
+        sms = [dict(self.account, text='输入手机号/邮箱'), dict(self.button, text='账号密码')]
+        self.ocr.run.side_effect = [sms, self.overlay]
+        ok, reason = login_helper._try_login(1, 'starrail', 'synthetic-account', 'synthetic-password', self.ocr)
+        self.assertFalse(ok)
+        self.assertIn('网络', reason)
+        self.click.assert_called_once()
+        self.assertEqual(self.click.call_args.kwargs['label'], '密码登录标签')
+        self.reserve.assert_not_called()
+        self.fill_account.assert_not_called()
+        self.fill_password.assert_not_called()
+
+    def test_submit_boundary_never_clicks_a_network_overlay(self):
+        with patch.object(login_helper, '_find_login_button', return_value=self.button) as button:
+            submitted = login_helper._submit_login(1, 0, 0, self.overlay, self.password,
+                                                    self.ocr, 'fixture', 'genshin')
+        self.assertFalse(submitted)
+        button.assert_not_called()
+        self.click.assert_not_called()
+
+    def test_new_network_overlay_after_password_entry_stops_before_submit_helper(self):
+        self.ocr.run.side_effect = [self.form, self.overlay]
+        self.fill_account.return_value = (True, self.form, self.account)
+        self.fill_password.return_value = (True, self.form)
+        with patch.object(login_helper, '_submit_login', side_effect=AssertionError('network overlay reached submit')) as submit:
+            ok, reason = login_helper._try_login(1, 'genshin', 'synthetic-account', 'synthetic-password', self.ocr)
+        self.assertFalse(ok)
+        self.assertIn('网络', reason)
+        submit.assert_not_called()
+        self.click.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
