@@ -29,6 +29,33 @@ MAIN_VALUE = 'MIHOYOSDK_ADL_0'
 READ_ONLY = True
 
 
+def main_size_label(game: str) -> str:
+    """Describe one registry value's stored byte count without fetching its data."""
+    path = GAMES.get(game)
+    if not path or winreg is None:
+        return "无法查询"
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_QUERY_VALUE)
+    except FileNotFoundError:
+        return "缺失"
+    except OSError:
+        return "无法查询"
+    with key as handle:
+        query = ctypes.WinDLL("advapi32").RegQueryValueExW
+        query.argtypes = [wintypes.HKEY, wintypes.LPCWSTR, wintypes.LPDWORD,
+                          wintypes.LPDWORD, wintypes.LPBYTE, wintypes.LPDWORD]
+        query.restype = wintypes.LONG
+        size = wintypes.DWORD()
+        # lpData stays NULL. Never allocate a data buffer or retry for the value.
+        status = query(int(handle), MAIN_VALUE, None, None, None, ctypes.byref(size))
+    if status == 2:  # ERROR_FILE_NOT_FOUND
+        return "缺失"
+    return f"{size.value} 字节" if status == 0 else "无法查询"
+
+
 def read_all(game: str) -> dict:
     """Read bytes only; never create or open a key for writing."""
     path = GAMES.get(game)

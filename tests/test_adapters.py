@@ -398,16 +398,19 @@ class ZZZRegressionTests(unittest.TestCase):
             clock[0] += seconds
         with patch.object(zzz.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(zzz.time, "sleep", side_effect=sleep), \
+                patch.object(zzz.os, "environ", {}), \
+                patch.object(zzz, "login_helper", SimpleNamespace(automation_block_reason=lambda game: "")), \
                 patch.object(adapter, "_wait_once", side_effect=wait_once), \
-                patch.object(adapter, "_spawn"), \
+                patch.object(adapter, "_spawn") as spawn, \
                 patch.object(zzz, "_finish_check", side_effect=[False, True]), \
-                patch.object(zzz, "_cli_text_after", return_value=""), \
+                patch.object(zzz, "_cli_text_after", return_value="未获取到游戏截图"), \
                 patch.object(zzz, "_tail_od_log", return_value=""), \
                 patch.object(zzz, "swap_display_profile"), \
                 patch.object(zzz.game_proc, "close", return_value=True), \
                 patch.object(zzz.game_proc, "wait_gone", return_value=True):
             self.assertTrue(adapter.wait(90))
             self.assertEqual(budgets, [90, 35])
+            self.assertEqual(spawn.call_count, 1)
 
     def test_runner_executes_fake_upstream_without_exposing_saved_password(self):
         with tempfile.TemporaryDirectory() as td:
@@ -566,15 +569,49 @@ class ZZZRegressionTests(unittest.TestCase):
         self.assertEqual(Enter().check_login_related(None), "risk locked")
         helper.login_once.assert_not_called()
 
+    def test_logout_dialog_blocks_both_native_confirm_paths_and_login(self):
+        from adapters.onedragon_safe_runner import guard_login_navigation
+        helper = SimpleNamespace(automation_block_reason=lambda game: "",
+                                 password_login_allowed=lambda game: True,
+                                 login_once=Mock(return_value=(True, "unexpected")))
+        click = Mock(return_value="clicked")
+        class Enter:
+            def check_login_related(self, screen):
+                return click("logout-confirm")
+            def match_login_error(self, screen):
+                return click("generic-confirm")
+            def round_wait(self, message, wait):
+                return "unexpected login"
+            def round_by_find_area(self, screen, group, area):
+                return SimpleNamespace(is_success=area in screen)
+            def round_fail(self, reason):
+                return reason
+        guard_login_navigation(Enter, helper=helper, allow_auto_login=True)
+        dialog = {"标题-退出登录", "按钮-退出登录-确定"}
+        for method in (Enter.check_login_related, Enter.match_login_error):
+            for extra in (set(), {"点击进入游戏"}, {"国服-账号密码-新"}):
+                with self.subTest(method=method.__name__, extra=extra), patch("builtins.print") as notice:
+                    result = method(Enter(), dialog | extra)
+                    self.assertIn("退出登录", result)
+                    notice.assert_called_once_with("[hoyo-login-stop]", flush=True)
+        helper.login_once.assert_not_called()
+        click.assert_not_called()
+
     def test_remembered_session_keeps_normal_enter_path(self):
         from adapters.onedragon_safe_runner import guard_login_navigation
         class Enter:
             def check_login_related(self, screen):
                 return "reuse-session"
+            def match_login_error(self, screen):
+                return "normal-error-route"
             def round_by_find_area(self, screen, group, area):
-                return SimpleNamespace(is_success=True)
+                return SimpleNamespace(is_success=area in screen)
         guard_login_navigation(Enter)
-        self.assertEqual(Enter().check_login_related(None), "reuse-session")
+        normal = {"点击进入游戏", "按钮-登陆其他账号"}
+        for extra in (set(), {"标题-退出登录"}, {"按钮-退出登录-确定"}):
+            with self.subTest(extra=extra):
+                self.assertEqual(Enter().check_login_related(normal | extra), "reuse-session")
+                self.assertEqual(Enter().match_login_error(normal | extra), "normal-error-route")
 
     def test_password_is_hidden_only_in_child_configuration_view(self):
         from adapters.onedragon_safe_runner import disable_native_password_login
@@ -622,19 +659,32 @@ class ZZZRegressionTests(unittest.TestCase):
                 self.assertTrue(zzz.restore_stashed_settings(cfg))
                 self.assertEqual(original.read_bytes(), b"my-original-display-settings")
 
-    def test_login_failure_is_never_retried(self):
-        adapter = zzz.ZZZAdapter({}, [])
-        adapter.proc = SimpleNamespace(poll=lambda: 0)
-        adapter._t0 = time.time()
-        with patch.object(adapter, "_wait_once", return_value=True), \
-                patch.object(zzz, "_finish_check", return_value=False), \
-                patch.object(zzz, "_cli_text_after", return_value="未配置账号密码"), \
-                patch.object(adapter, "_spawn"), \
-                patch.object(zzz, "swap_display_profile"), \
-                patch.object(zzz.time, "sleep"), \
-                patch.object(zzz.game_proc, "close") as close:
-            self.assertFalse(adapter.wait(60))
-            close.assert_not_called()
+    def test_login_failure_or_missing_child_log_is_never_retried(self):
+        for message in ("未配置账号密码", "自动登录失败", "自动登录辅助异常", "自动登录已尝试一次",
+                        "已拦截退出登录确认", "网络异常", "网络连接异常", "网络连接失败", "网络错误",
+                        "网络请求超时", "[hoyo-login-stop]", "", " \r\n"):
+            adapter = zzz.ZZZAdapter({}, [])
+            adapter.proc = SimpleNamespace(poll=lambda: 0)
+            adapter._t0 = time.time()
+            with self.subTest(message=message), \
+                    patch.object(zzz.os, "environ", {}), \
+                    patch.object(zzz, "login_helper", SimpleNamespace(automation_block_reason=lambda game: "")), \
+                    patch.object(adapter, "_wait_once", return_value=True), \
+                    patch.object(zzz, "_cli_text_after", return_value=message), \
+                    patch.object(zzz, "_tail_od_log", return_value=""), \
+                    patch.object(adapter, "_spawn") as spawn, \
+                    patch.object(zzz, "swap_display_profile"), \
+                    patch.object(zzz.time, "sleep"), \
+                    patch.object(zzz.game_proc, "wait_gone"), \
+                    patch.object(zzz.game_proc, "close") as close:
+                self.assertFalse(adapter.wait(60))
+                self.assertEqual(spawn.call_count, 0)
+                close.assert_not_called()
+
+    def test_runner_stop_overrides_generic_workflow_completion(self):
+        text = "[hoyo-login-stop]\n执行成功 返回状态 全部结束"
+        with patch.object(zzz, "_cli_text_after", return_value=text):
+            self.assertFalse(zzz._finish_check(0))
 
     def test_live_game_blocks_display_swap(self):
         with patch.object(zzz.game_proc, "running", return_value=True), \

@@ -16,6 +16,10 @@ RISK_LINE = (
     "SendNotification info is:login_flow_server_response_error, "
     "error code is: -3254, error msg is:您的账号存在安全风险，请修改密码后再登录\n"
 ).encode("utf-8")
+NATIVE_RISK_LINE = (
+    rb"[MiHoYoSDK:0101/000001.001:42:INFO:\MiHoYoSDKNotificationManager.cpp(251)] "
+    + RISK_LINE.split(b"] ", 1)[1].replace(b"\n", b"\r\n")
+)
 
 
 class SdkCursorTests(unittest.TestCase):
@@ -34,6 +38,24 @@ class SdkCursorTests(unittest.TestCase):
         self.assertFalse(cursor.poll_risk())
         self.append(RISK_LINE)
         self.assertTrue(cursor.poll_risk())
+        self.assertFalse(cursor.poll_risk())
+
+    def test_mixed_case_sdk_tag_with_native_file_and_line_prefix(self):
+        self.path.write_bytes(NATIVE_RISK_LINE)
+        cursor = sdk_session.SdkLogCursor(self.path)
+        self.assertFalse(cursor.poll_risk())
+        self.append(NATIVE_RISK_LINE[:18])
+        self.assertFalse(cursor.poll_risk())
+        self.append(NATIVE_RISK_LINE[18:])
+        self.assertTrue(cursor.poll_risk())
+        self.assertFalse(cursor.poll_risk())
+
+    def test_sdk_tag_cannot_swallow_other_fields_or_embedded_notifications(self):
+        cursor = sdk_session.SdkLogCursor(self.path)
+        self.append(b"[INFO:SDK] logging body: " + NATIVE_RISK_LINE)
+        self.append(b"[MiHoYoSDK:metadata] echoed: " + RISK_LINE)
+        self.append(NATIVE_RISK_LINE.replace(b"-3254", b"-32540"))
+        self.append(NATIVE_RISK_LINE.replace(b"MiHoYoSDK:", b"Unrelated:"))
         self.assertFalse(cursor.poll_risk())
 
     def test_missing_log_and_split_utf8_notification(self):
@@ -111,7 +133,7 @@ class SdkLoginSafetyTests(unittest.TestCase):
 
     def test_fresh_server_risk_prevents_any_password_input_and_survives_restart(self):
         login_helper.start_sdk_observation("genshin")
-        self.path.write_bytes(RISK_LINE)
+        self.path.write_bytes(NATIVE_RISK_LINE)
         with patch.object(login_helper, "_try_login") as form:
             ok, message = login_helper.try_login(1, "genshin", "synthetic", "synthetic", Mock())
         self.assertFalse(ok)

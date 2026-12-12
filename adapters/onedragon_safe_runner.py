@@ -12,6 +12,28 @@ import sys
 from pathlib import Path
 
 
+LOGIN_STOP_MARK = "[hoyo-login-stop]"
+
+
+def _stop_login(operation, reason):
+    # Upstream can swallow a failed step and still report overall completion.
+    # The parent needs a fixed signal, never OCR contents or account details.
+    print(LOGIN_STOP_MARK, flush=True)
+    return operation.round_fail(reason)
+
+
+def _guard_logout_dialog(handler):
+    @wraps(handler)
+    def guarded(self, screen):
+        # The title alone is a fuzzy match. Require the matching confirmation
+        # control in the same frame before overriding an ordinary entry screen.
+        if (self.round_by_find_area(screen, "打开游戏", "标题-退出登录").is_success
+                and self.round_by_find_area(screen, "打开游戏", "按钮-退出登录-确定").is_success):
+            return _stop_login(self, "已拦截退出登录确认，请手动检查游戏")
+        return handler(self, screen)
+    return guarded
+
+
 def disable_native_password_login(account_class, one_dragon_class):
     """Fail closed if an upstream update changes the credential interface."""
     password = getattr(account_class, "password", None)
@@ -33,6 +55,7 @@ def guard_login_navigation(enter_game_class, helper=None, allow_auto_login=False
     if not callable(original):
         raise RuntimeError("OneDragon 登录界面接口已变化，已停止运行")
 
+    @_guard_logout_dialog
     @wraps(original)
     def check_login_related(self, screen):
         # A remembered game session may display an account-switch link alongside
@@ -43,24 +66,33 @@ def guard_login_navigation(enter_game_class, helper=None, allow_auto_login=False
                          "国际服-密码输入区域", "B服新-登录记录", "B服新-手机号登录"):
                 if self.round_by_find_area(screen, "打开游戏", area).is_success:
                     if not allow_auto_login or helper is None:
-                        return self.round_fail("需要手动登录；未启用自动密码登录")
+                        return _stop_login(self, "需要手动登录；未启用自动密码登录")
                     reason = helper.automation_block_reason("zzz")
                     if reason or not helper.password_login_allowed("zzz"):
-                        return self.round_fail(reason or helper.gate_msg("zzz"))
+                        return _stop_login(self, reason or helper.gate_msg("zzz"))
                     if getattr(self, "_hoyo_login_requested", False):
-                        return self.round_fail("自动登录已尝试一次，不重复提交")
+                        return _stop_login(self, "自动登录已尝试一次，不重复提交")
                     self._hoyo_login_requested = True
                     try:
                         ok, message = helper.login_once("zzz", "ZenlessZoneZero.exe",
                                                         max_wait_s=180)
                     except Exception as exc:
-                        return self.round_fail("自动登录辅助异常（%s），已停止" % type(exc).__name__)
+                        return _stop_login(self, "自动登录辅助异常（%s），已停止" % type(exc).__name__)
                     if not ok:
-                        return self.round_fail("自动登录失败：%s" % message)
+                        return _stop_login(self, "自动登录失败：%s" % message)
                     return self.round_wait("安全自动登录已完成，继续当前游戏会话", wait=1)
         return original(self, screen)
 
     enter_game_class.check_login_related = check_login_related
+
+    # Some versions call the generic confirmation handler directly after
+    # loading, without going through check_login_related first.
+    original_error = getattr(enter_game_class, "match_login_error", None)
+    if original_error is not None:
+        if not callable(original_error):
+            raise RuntimeError("OneDragon 登录异常接口已变化，已停止运行")
+
+        enter_game_class.match_login_error = _guard_logout_dialog(original_error)
 
 
 def main(argv=None):

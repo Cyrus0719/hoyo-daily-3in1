@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -8,6 +9,17 @@ from scripts.build_release import build
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_public_markdown_has_no_plain_mobile_numbers(self):
+        root = Path(__file__).resolve().parents[1]
+        mobile = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+        found = []
+        for path in [root / "README.md", *(root / "docs").rglob("*.md")]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if mobile.search(line):
+                    found.append((str(path.relative_to(root)), number))
+        # Report locations only. Never echo a private string in CI.
+        self.assertEqual(found, [])
+
     def test_only_tracked_source_is_packaged(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -17,8 +17,10 @@ SDK_LOGS = {
     "starrail": _ROOT / "崩坏：星穹铁道" / "logs" / "MiHoYoSDK.log",
     "zzz": _ROOT / "绝区零" / "logs" / "NativeSDK.log",
 }
+# Native clients use a mixed-case product tag, while some logs use a level.
+# End the header at its first closing bracket so quoted messages stay inert.
 _RISK = re.compile(
-    rb"^(?:\[[A-Z]+:[^\r\n]{1,512}\]\s*)?"
+    rb"^(?:\[(?:MiHoYoSDK|[A-Z]+):[^\]\r\n]{1,512}\][ \t]*)?"
     rb"SendNotification info is:login_flow_server_response_error,\s*"
     rb"error code is:\s*(-?\d+)\s*,"
 )

@@ -184,6 +184,13 @@ def run_game(game_key, games_cfg, dry_run=False):
             log.error("[%s] 执行结束 ok=False（blocked）：等待网络期间已暂停或触发登录保护", game_key)
             return "blocked"
         if not network_ready:
+            try:
+                import adl_guard
+                size_label = adl_guard.main_size_label(game_key)
+            except Exception:
+                size_label = "无法查询"
+            log.info("[登录态] [%s] 网络预检未通过时的本地记录大小：%s（不能据此判断登录是否有效）",
+                     game_key, size_label)
             log.error("[%s] 执行结束 ok=False（network）：%s；本次未启动游戏或提交登录", game_key, network_message)
             return "network"
         # The user may have opened the game while its proxy was starting.

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # 能 import �
 import win_guard      # noqa: E402  游戏窗口兜底（16:9 检查/纠正）
 import game_proc      # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
 import display_mode   # noqa: E402  注册表显示设置（两套键）
+from adapters.onedragon_safe_runner import LOGIN_STOP_MARK  # noqa: E402
 try:
     import login_helper   # noqa: E402  把账号密码写进 OneDragon（原生账号密码登录）
 except Exception as _login_err:   # noqa: BLE001  依赖缺失不该拖垮整个适配器
@@ -59,9 +60,16 @@ ZZZ_OK_MARK = "全部结束"
 # 重试的抖动，不是没干活（用户反馈"其它的倒是正常"也印证了这一点）。
 # 所以把"真失败"和"抖动"分开：真失败永远判负；抖动只要最终跑到「全部结束」且次数很少，只记 WARNING。
 ZZZ_FATAL_PATTERNS = (
+    LOGIN_STOP_MARK,
     "暂停启动",
     "未配置账号密码",          # OneDragon 的账号密码登录没配（掉登录时走不通）
     "返回状态 异常",            # 某一步真的以异常状态收尾（不是重试能盖过去的）
+)
+ZZZ_NO_RETRY_PATTERNS = (
+    LOGIN_STOP_MARK, "未配置账号密码", "账号登录过期", "需要手动登录",
+    "国服-输入账号密码", "国际服-输入账号密码", "密码错误", "账号存在风险", "验证码", "风控",
+    "已拦截退出登录确认", "登录失败", "登录超时", "自动登录辅助异常", "自动登录已尝试一次",
+    "网络异常", "网络连接异常", "网络连接失败", "网络错误", "网络请求超时", "网络连接超时",
 )
 # 抖动类：允许在跑到「全部结束」的前提下出现，但超过上限仍判负
 ZZZ_FLICKER_LIMITS = {
@@ -457,7 +465,7 @@ class ZZZAdapter:
         return False
 
     def wait(self, timeout_s: int) -> bool:
-        """等 OneDragon CLI 跑完，并按日志判定成败；3 分钟内收工就重试一次。
+        """等 OneDragon CLI 跑完，短时启动故障可重试一次，登录或网络异常不重启。
 
         两处坑（都实测过）：
           · 退出码不可信：今天内部因为「未获取到游戏截图」直接暂停启动，退出码却是 0；
@@ -483,17 +491,16 @@ class ZZZAdapter:
             return False
         elapsed = time.time() - self._t0
         text = _cli_text_after(self._log_base)
-        if any(p in text for p in ("未配置账号密码", "账号登录过期", "需要手动登录",
-                                    "国服-输入账号密码", "国际服-输入账号密码",
-                                    "密码错误", "账号存在风险", "验证码", "风控")):
-            log.error("[zzz] 登录需要人工处理，停止本次运行，不重启重试")
+        if not text.strip():
+            # A missing log also hides the child's login stop marker.
+            log.error("[zzz] 无法从本次引擎日志确认登录状态，停止运行，不重启重试")
+            return False
+        if any(p in text for p in ZZZ_NO_RETRY_PATTERNS):
+            log.error("[zzz] 登录或网络需要人工检查，停止本次运行，不重启重试")
             return False
         if elapsed >= 180:
             return False
-        tail = _tail_od_log(4000).strip()
         log.warning("[zzz] 启动后仅 %.1f 秒就收工，判定为启动阶段失败，重试一次", elapsed)
-        if tail:
-            log.warning("[zzz] OneDragon 日志尾部: %s", tail[-1200:])
         # 重试前把游戏清干净、窗口档重新铺一遍（否则第二趟会撞上同一个坏窗口）
         if not game_proc.close("ZenlessZoneZero.exe", grace_s=30, force_after_s=180):
             log.error("[zzz] 游戏进程没退干净 → 放弃重试（不再连环快开快关游戏）")
