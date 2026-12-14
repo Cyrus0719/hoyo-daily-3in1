@@ -8,6 +8,8 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
+import re
 import socket
 import time
 import urllib.request
@@ -15,6 +17,7 @@ from urllib.parse import urlsplit
 
 
 _LOGIN_HOST = "passport-api.mihoyo.com"
+_GAME_DOMAINS = ("mihoyo.com", "yuanshen.com")
 _WAIT_MESSAGE = "本机代理尚未就绪，正在等待代理程序启动；尚未打开游戏或提交登录。"
 _TIMEOUT_MESSAGE = "本机代理尚未就绪，本次未启动游戏。请先启动代理程序，或在系统设置中关闭不使用的代理。"
 _CONFIG_MESSAGE = "无法安全确认本机代理设置，本次未启动游戏；请检查系统代理地址和端口。"
@@ -32,6 +35,67 @@ def _stop_message(stop_reason):
         return _UNKNOWN_STOP_MESSAGE
 
 
+def _user_routes() -> tuple[str, str, str] | None:
+    """Read the current user's explicit manual proxy and both exception lists."""
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_QUERY_VALUE) as key:
+            if winreg.QueryValueEx(key, "ProxyEnable")[0] != 1:
+                return None
+            try:
+                if winreg.QueryValueEx(key, "AutoConfigURL")[0]:
+                    return None
+            except FileNotFoundError:
+                pass
+            server = winreg.QueryValueEx(key, "ProxyServer")[0]
+            bypass = winreg.QueryValueEx(key, "ProxyOverride")[0]
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_QUERY_VALUE) as key:
+            no_proxy = winreg.QueryValueEx(key, "NO_PROXY")[0]
+        if all(isinstance(item, str) for item in (server, bypass, no_proxy)):
+            return server, bypass, no_proxy
+    except (ImportError, OSError):
+        pass
+    return None
+
+
+def _saved_game_exceptions(env) -> bool:
+    # A scheduler or panel started before a settings change can still pass
+    # yesterday's NO_PROXY to games. Only sync rules selected in BOTH places,
+    # and only for the same plain local proxy, never an unrelated route.
+    proxies = {env[k].strip().lower().removeprefix("http://").removesuffix("/")
+               for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") if env.get(k)}
+    if len(proxies) != 1:
+        return False
+    endpoint = proxies.pop()
+    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}", endpoint):
+        return False
+    if not 0 < int(endpoint.rsplit(":", 1)[1]) <= 65535:
+        return False
+    routes = _user_routes()
+    if not routes:
+        return False
+    server, bypass, no_proxy = routes
+    if server.strip().lower() != endpoint:
+        return False
+    windows = {s.strip().lower() for s in bypass.split(";")}
+    user = {s.strip().lower() for s in no_proxy.split(",")}
+    return all(d in user and d in windows and "*." + d in windows for d in _GAME_DOMAINS)
+
+
+def game_environment(env=None) -> dict:
+    """Apply already saved game exclusions to a private Windows child environment."""
+    child = (os.environ if env is None else env).copy()
+    if _saved_game_exceptions(child):
+        old = child.get("NO_PROXY", "")
+        existing = {s.strip().lower() for s in old.split(",")}
+        missing = [d for d in _GAME_DOMAINS if d not in existing]
+        if missing and "*" not in existing:
+            child["NO_PROXY"] = ",".join(([old] if old else []) + missing)
+    return child
+
+
 def _local_proxy():
     """Return an effective loopback HTTPS proxy, without DNS or external I/O."""
     proxies = urllib.request.getproxies()
@@ -46,7 +110,7 @@ def _local_proxy():
             proxies = registry()
             proxy = proxies.get("https") or proxies.get("all")
             bypass = getattr(urllib.request, "proxy_bypass_registry", bypass)
-    if not proxy or bypass(_LOGIN_HOST):
+    if not proxy or bypass(_LOGIN_HOST) or _saved_game_exceptions(os.environ):
         return None
     if not isinstance(proxy, str):
         raise ValueError("invalid proxy configuration")

@@ -23,6 +23,7 @@ class NetworkReadinessTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(network, "_user_routes", return_value=None))
         self.clock = FakeClock()
 
     def fixture(self, proxies=None, bypass=False, registry=None, registry_bypass=False):

@@ -37,6 +37,7 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         self.clock = FakeClock()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch("network_readiness._user_routes", return_value=None))
         self.ocr = Mock()
         self.launch = Mock()
         self.launch.return_value.poll.return_value = 0
@@ -140,6 +141,17 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         self.assertLessEqual(self.clock.elapsed, 20)
         self.assertIn("20 秒启动准备", message)
         helper.subprocess.Popen.assert_called_once()
+        helper.get_account.assert_not_called()
+        helper.try_login.assert_not_called()
+
+    def test_game_launch_receives_direct_exceptions_in_child_only(self):
+        environment = {"NO_PROXY": "mihoyo.com,yuanshen.com"}
+        with patch("network_readiness.game_environment", return_value=environment), \
+                patch.object(helper, "_wait_usable_window", return_value=(None, None)):
+            for game in ("genshin", "starrail"):
+                with self.subTest(game=game):
+                    helper.ensure_session(game, "synthetic.exe", launch_cmd=["synthetic.exe"], timeout_s=20)
+                    self.assertTrue(helper.subprocess.Popen.call_args.kwargs.get("env") is environment)
         helper.get_account.assert_not_called()
         helper.try_login.assert_not_called()
 

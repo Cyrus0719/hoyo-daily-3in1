@@ -1754,7 +1754,9 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
         if automation_block_reason(game):
             return False, automation_block_reason(game)
         try:
+            from network_readiness import game_environment
             subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+                             env=game_environment(),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as error:
             return False, "游戏启动失败（%s）" % type(error).__name__

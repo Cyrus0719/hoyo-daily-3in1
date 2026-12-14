@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # 能 import �
 import win_guard      # noqa: E402  游戏窗口兜底（16:9 检查/纠正）
 import game_proc      # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
 import display_mode   # noqa: E402  注册表显示设置（两套键）
+from network_readiness import game_environment  # noqa: E402
 from adapters.onedragon_safe_runner import LOGIN_STOP_MARK  # noqa: E402
 try:
     import login_helper   # noqa: E402  把账号密码写进 OneDragon（原生账号密码登录）
@@ -434,7 +435,7 @@ class ZZZAdapter:
 
     def _spawn(self, env, args):
         self._log_base = _cli_log_size()   # 只看本次运行新写的日志
-        self.proc = subprocess.Popen(args, cwd=str(ONE_DRAGON_DIR), env=env,
+        self.proc = subprocess.Popen(args, cwd=str(ONE_DRAGON_DIR), env=game_environment(env),
                                      stdin=subprocess.DEVNULL,
                                      stdout=self._cli_log, stderr=subprocess.STDOUT,
                                      creationflags=_NO_WINDOW_FLAGS)
