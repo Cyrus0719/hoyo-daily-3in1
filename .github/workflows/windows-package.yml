@@ -46,7 +46,23 @@ jobs:
           TAG_VERSION: ${{ github.ref_name }}
         run: |
           $version = if ($env:REQUESTED_VERSION) { $env:REQUESTED_VERSION } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:TAG_VERSION } else { 'v0.0.0-ci' }
+          # Get-Acl alone omits mandatory integrity labels. Compare icacls output
+          # on the same runner without printing file names or ACLs to CI logs.
+          function Get-DesktopSnapshot {
+            $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+            $paths = @($desktop) + @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File -Force | Sort-Object Name | Select-Object -ExpandProperty FullName)
+            foreach ($path in $paths) {
+              icacls.exe $path /L
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect desktop permissions' }
+              if ($path -ne $desktop) { (Get-FileHash -LiteralPath $path).Hash }
+            }
+          }
+          $before = Get-DesktopSnapshot | Out-String
           python scripts/build_windows.py --version $version --install-build-tools --test-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($before -cne (Get-DesktopSnapshot | Out-String)) {
+            throw 'Packaging or installer smoke test changed desktop permissions or shortcuts'
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-app
