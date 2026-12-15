@@ -37,7 +37,6 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         self.clock = FakeClock()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch("network_readiness._user_routes", return_value=None))
         self.ocr = Mock()
         self.launch = Mock()
         self.launch.return_value.poll.return_value = 0
@@ -144,16 +143,35 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         helper.get_account.assert_not_called()
         helper.try_login.assert_not_called()
 
-    def test_game_launch_receives_direct_exceptions_in_child_only(self):
-        environment = {"NO_PROXY": "mihoyo.com,yuanshen.com"}
-        with patch("network_readiness.game_environment", return_value=environment), \
-                patch.object(helper, "_wait_usable_window", return_value=(None, None)):
+    def test_game_launch_inherits_environment_without_rewriting_proxy_settings(self):
+        with patch.object(helper, "_wait_usable_window", return_value=(None, None)):
             for game in ("genshin", "starrail"):
                 with self.subTest(game=game):
                     helper.ensure_session(game, "synthetic.exe", launch_cmd=["synthetic.exe"], timeout_s=20)
-                    self.assertTrue(helper.subprocess.Popen.call_args.kwargs.get("env") is environment)
+                    self.assertNotIn("env", helper.subprocess.Popen.call_args.kwargs)
         helper.get_account.assert_not_called()
         helper.try_login.assert_not_called()
+
+    def test_unready_login_form_is_retried_before_an_attempt_counts(self):
+        # 2026-12-15: the Genshin login dialog was captured while still fading in.
+        # try_login could not read the password field, but nothing had been typed
+        # or submitted. That must not consume the single password attempt.
+        self.ocr.run.return_value = [
+            {"text": "请输入密码", "score": 0.99, "x1": 700, "y1": 450, "x2": 900, "y2": 490},
+            {"text": "进入游戏", "score": 0.99, "x1": 800, "y1": 600, "x2": 1000, "y2": 640},
+        ]
+        helper.password_login_allowed.return_value = True
+        helper.get_account.return_value = ("synthetic-account", "synthetic-password")
+        helper.try_login.side_effect = [
+            (False, "没找到密码输入框（画面可能不是登录界面）"),
+            (False, "账号或密码错误"),
+        ]
+        ok, message = helper.ensure_session("genshin", "YuanShen.exe", launch_cmd=["synthetic.exe"],
+                                             login_wait_s=30, timeout_s=120)
+        self.assertFalse(ok)
+        self.assertEqual(message, "账号或密码错误")
+        self.assertEqual(helper.try_login.call_count, 2)
+        self.assertGreaterEqual(self.clock.elapsed, 40)
 
     def test_game_closed_during_startup_exits_without_relaunching_or_typing(self):
         self.ocr.run.return_value = [{"text": "启动提示", "score": 0.99}]

@@ -1,3 +1,3 @@
 """Application source version; Windows bundles also carry package-manifest.json."""
 
-VERSION = "1.9.6"
+VERSION = "1.9.7"

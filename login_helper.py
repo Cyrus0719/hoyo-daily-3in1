@@ -1726,6 +1726,12 @@ def login_once(game: str, exe: str, tag: str = "", max_wait_s: int = 150):
         ocr.close()
 
 
+def _login_form_not_ready(message: str) -> bool:
+    """try_login 的失败是否只是画面还没渲染好（没有输入/提交过密码）。"""
+    return any(marker in (message or "") for marker in (
+        "没找到密码输入框", "画面不是可确认的登录表单", "OCR 没读出文字", "截不到窗口"))
+
+
 def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                    wait_window_s: int = 240, login_wait_s: int = 180, timeout_s=None):
     """Launch at most once, keep that game alive, and hand its confirmed session on.
@@ -1754,9 +1760,7 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
         if automation_block_reason(game):
             return False, automation_block_reason(game)
         try:
-            from network_readiness import game_environment
             subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
-                             env=game_environment(),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as error:
             return False, "游戏启动失败（%s）" % type(error).__name__
@@ -1790,6 +1794,8 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                         login_since = None
                     hwnd = replacement
                 elif not game_proc.running(exe):
+                    if sdk_needs_password(game):
+                        return False, "游戏已退出：已进入登录界面后自行关闭（本地登录记录已失效）；请到官方启动器手动登录一次。没有重新拉起游戏或追加登录"
                     return False, "游戏已退出，已结束启动准备；没有重新拉起游戏或追加登录"
                 if time.monotonic() - last_progress >= 15:
                     last_progress = time.monotonic()
@@ -1839,14 +1845,21 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                     account, password = get_account(game)
                     if not account:
                         return False, "尚未配置这款游戏的完整账号密码"
-                    login_tried = True
                     ok, message = try_login(hwnd, game, account, password, ocr,
                                             max_wait_s=min(login_wait_s, _remaining(deadline)), exe=exe,
                                             window_wait_s=min(120, _remaining(deadline)), deadline=deadline)
-                    if not ok:
+                    if ok:
+                        login_tried = True
+                        login_since = None
+                        clean = 0
+                    elif _login_form_not_ready(message) and _remaining(deadline) > 5:
+                        # 2026-12-15：登录弹窗还在淡入/网页样式没加载完，OCR 读不到
+                        # 密码框。此时没有输入或提交任何东西，等下一帧再试，不要立刻判死。
+                        log.warning("[login] %s 登录界面还没渲染好（%s），继续等待画面加载…", game, message)
+                        login_since = time.monotonic()
+                    else:
+                        login_tried = True
                         return False, message
-                    login_since = None
-                    clean = 0
             elif boxes:
                 login_since = None
             if time.monotonic() - last_progress >= 15:
