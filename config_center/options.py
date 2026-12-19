@@ -20,10 +20,11 @@ import json
 import os
 import re
 from pathlib import Path
+import march_paths
 
 BASE = Path(__file__).resolve().parent.parent
 BG = BASE / "tools" / "BetterGI" / "BetterGI"
-M7A = BASE / "tools" / "March7thAssistant"
+M7A = march_paths.install_dir(BASE)
 OD = BASE / "OneDragon-ref"
 
 _DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -292,13 +293,19 @@ def _parse_comment_options(comment):
     return out if len(out) >= 2 else None
 
 
+def _m7a_lines():
+    # Sparse user files can lose inline comments when rewritten by YAML libraries.
+    for path in (M7A / "assets/config/config.example.yaml", march_paths.config_path(M7A)):
+        try:
+            yield from path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            continue
+
+
 def m7a_enums():
     """{键名: [可选值]} —— 直接从 config.yaml 的注释里解析。"""
-    path = M7A / "config.yaml"
-    if not path.is_file():
-        return {}
     out = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _m7a_lines():
         s = line.strip()
         if s.startswith("#") or "#" not in s or ":" not in s:
             continue
@@ -405,15 +412,12 @@ def m7a_features():
     """[{prefix, name, desc, keys:[...]}] —— 每个功能一项，keys 是它名下的全部键（按 config 顺序）。
     前端拿它给崩铁页生成「每个功能一张卡」，所以没被白名单写死的项也不会再漏。"""
     keys_in_file = []
-    path = M7A / "config.yaml"
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#") or ":" not in s:
-                continue
-            k = s.split(":", 1)[0].strip()
-            if k and " " not in k and k not in keys_in_file:
-                keys_in_file.append(k)
+    for line in _m7a_lines():
+        if not line or line[0].isspace() or line.startswith("#") or ":" not in line:
+            continue
+        k = line.split(":", 1)[0].strip()
+        if k and " " not in k and k not in keys_in_file:
+            keys_in_file.append(k)
     taken = {}
     for prefix, _nm, _ds in _M7A_FEATURES:
         for k in _M7A_FEATURE_EXTRA.get(prefix, ()):

@@ -20,6 +20,7 @@ import threading
 import time
 from functools import wraps
 from pathlib import Path
+import march_paths
 
 BASE = Path(__file__).resolve().parent.parent
 BACKUP_DIR = BASE / "config" / "backup"
@@ -53,7 +54,7 @@ except ImportError:  # noqa: BLE001
 
 # --------------------------------------------------------------------------- 注册表
 BG = BASE / "tools" / "BetterGI" / "BetterGI"
-M7A = BASE / "tools" / "March7thAssistant"
+M7A = march_paths.install_dir(BASE)
 OD = BASE / "OneDragon-ref"
 
 _SECRET_HINTS = ("password", "passwd", "pwd", "token", "secret", "cookie", "apikey",
@@ -169,11 +170,30 @@ def _discover():
     return extra
 
 
+def _entries():
+    # A tool can be upgraded or migrate its config while this server stays open.
+    for entry in _BUILTIN:
+        if entry["id"] == "m7a":
+            schema = M7A / "assets" / "config" / "config.example.yaml"
+            yield dict(entry, path=march_paths.config_path(M7A), schema=schema,
+                       create_ok=schema.is_file())
+        else:
+            yield entry
+    yield from _discover()
+
+
+def _display_path(path):
+    try:
+        return path.relative_to(BASE).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def list_files(force=False):
     now = time.time()
     if not force and _CACHE["files"] is not None and now - _CACHE["ts"] < 3:
         return _CACHE["files"]
-    files = _BUILTIN + _discover()
+    files = _entries()
     out = []
     for e in files:
         p = e["path"]
@@ -186,7 +206,7 @@ def list_files(force=False):
             "id": e["id"], "label": e["label"], "group": e["group"], "game": e["game"],
             "fmt": e["fmt"], "special": e["special"], "note": e["note"],
             "system": e.get("system", False),
-            "rel": str(p.relative_to(BASE)).replace(os.sep, "/") if str(p).startswith(str(BASE)) else str(p),
+            "rel": _display_path(p),
             "exists": st is not None, "size": st.st_size if st else 0,
             "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)) if st else "",
         })
@@ -196,7 +216,7 @@ def list_files(force=False):
 
 
 def get(fid):
-    for e in _BUILTIN + _discover():
+    for e in _entries():
         if e["id"] == fid:
             return e
     raise KeyError("未知的配置文件: %s" % fid)
@@ -246,7 +266,13 @@ def load_raw(fid):
     """只读磁盘上的真实内容（不补默认值）。"""
     meta = get(fid)
     p = meta["path"]
-    if not p.exists():
+    try:
+        text = _read_text(p)
+    except PermissionError:
+        if fid == "m7a":
+            raise PermissionError("三月七配置由管理员创建，当前没有读取权限。请用相同权限打开配置中心，不要重新安装。") from None
+        raise
+    except FileNotFoundError:
         if fid == "ours":
             example = p.with_name("daily_config.example.yaml")
             if example.is_file():
@@ -255,7 +281,6 @@ def load_raw(fid):
         if meta.get("create_ok"):        # 上游配置还没生成：当成空文件，保存时创建
             return meta, {}, ""
         raise FileNotFoundError(str(p))
-    text = _read_text(p)
     doc = _load(meta, text)
     if doc is None and meta.get("create_ok"):
         doc = {}
@@ -621,7 +646,7 @@ def _log_change(meta, applied, note):
 
 def raw_read(fid):
     meta, doc, text = load_doc(fid)
-    return {"text": text, "rel": str(meta["path"].relative_to(BASE)).replace(os.sep, "/"),
+    return {"text": text, "rel": _display_path(meta["path"]),
             "size": len(text), "fmt": meta["fmt"]}
 
 
@@ -752,9 +777,9 @@ def build_tree(fid):
     _count(tree)
     return {
         "meta": {"id": meta["id"], "label": meta["label"], "game": meta["game"], "fmt": meta["fmt"],
-                 "rel": str(meta["path"].relative_to(BASE)).replace(os.sep, "/"),
+                 "rel": _display_path(meta["path"]),
                  "note": meta["note"], "special": meta["special"], "size": len(text),
-                 "schema": str(Path(meta["schema"]).relative_to(BASE)).replace(os.sep, "/") if meta.get("schema") else "",
+                 "schema": _display_path(meta["schema"]) if meta.get("schema") else "",
                  "fields": len(fields),
                  "defaults": sum(1 for n in fields if n.get("is_default")),
                  "order": meta.get("order") or ""},

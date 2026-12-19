@@ -35,6 +35,7 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 import game_proc   # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
+from game_network import GameNetworkError
 CONFIG = BASE / "config" / "daily_config.yaml"
 LOG_DIR = BASE / "logs"
 LOCK_FILE = BASE / "_auto_daily.lock"
@@ -198,6 +199,9 @@ def run_game(game_key, games_cfg, dry_run=False):
         log.info("[%s] 引擎已启动，等待完成…", game_key)
         ok = adapter.wait(timeout_s=int(g.get("timeout_minutes", 90) * 60))
         result = "ok" if ok else "failed"
+    except GameNetworkError as exc:
+        log.error("[%s] 网络连接失败：%s", game_key, exc)
+        result = "network"
     except Exception as exc:
         log.error("[%s] 执行异常：%s", game_key, str(exc))
         result = "error"

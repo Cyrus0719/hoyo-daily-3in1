@@ -12,6 +12,20 @@ from instance_lock import InstanceLock
 
 
 class DailyTests(unittest.TestCase):
+    def test_game_network_error_has_own_result_without_engine_wait(self):
+        adapter = Mock()
+        adapter.start.side_effect = daily.GameNetworkError("network overlay")
+        with patch.object(daily, "_automation_block_reason", return_value=""), \
+                patch.object(daily.game_proc, "running", return_value=False), \
+                patch.object(daily, "build_adapter", return_value=adapter), \
+                patch.object(daily, "kill_game", return_value=True), \
+                patch("adl_guard.check_and_repair", return_value={}), \
+                patch("login_helper.start_adl_watch", return_value=None), \
+                patch("login_helper.snapshot_adl"):
+            result = daily.run_game("genshin", {"genshin": {"display": {"auto_switch_window": False}}})
+        self.assertEqual(result, "network")
+        adapter.wait.assert_not_called()
+
     def setUp(self):
         for item in (patch("login_helper.start_sdk_observation"),
                      patch("login_helper.start_sdk_risk_watch", return_value=None)):

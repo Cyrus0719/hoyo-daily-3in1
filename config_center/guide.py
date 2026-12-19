@@ -13,10 +13,11 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+import march_paths
 
 BASE = Path(__file__).resolve().parent.parent
 BG = BASE / "tools" / "BetterGI" / "BetterGI"
-M7A = BASE / "tools" / "March7thAssistant"
+M7A = march_paths.install_dir(BASE)
 OD = BASE / "OneDragon-ref"
 LOCALLOW = Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "LocalLow" / "miHoYo"
 
@@ -107,11 +108,11 @@ GROUPS = [
         "title": "崩坏：星穹铁道 · 三月七助手",
         "sub": "清体力计划、每日实训、周常都在 config.yaml；它自己也有大量带注释的默认配置。",
         "paths": [
-            _p("三月七配置", M7A / "config.yaml",
+            _p("三月七配置", march_paths.config_path(M7A),
                "配置中心『崩铁』页都写这里；config.yaml 是稀疏文件，没写的就是用默认值"),
             _p("完整默认配置（每个键都有中文注释）", M7A / "assets" / "config" / "config.example.yaml",
                "想知道某个键是什么意思、能填什么，直接搜这个文件"),
-            _p("三月七日志目录", M7A / "logs",
+            _p("三月七日志目录", march_paths.config_path(M7A).parent / "logs",
                "每天一个 YYYY-MM-DD.log；『账号登录过期』『没有找到游戏窗口』都在里面"),
             _p("游戏自己的日志", _game_log_dir("崩坏：星穹铁道") / "Player.log",
                "登录态、崩溃信息；游戏没起来时这里通常是空的"),
@@ -206,7 +207,7 @@ TROUBLES = [
         "title": "崩铁跑完了不退出 / 一直『没有找到游戏窗口』",
         "why": "三月七遇到登录过期会一直空转截图；我们会在命中『账号登录过期』时强制收尾。",
         "items": [
-            _p("三月七今日日志", M7A / "logs", "搜『账号登录过期』『没有找到游戏窗口』"),
+            _p("三月七今日日志", march_paths.config_path(M7A).parent / "logs", "搜『账号登录过期』『没有找到游戏窗口』"),
             _p("三月七完整默认配置", M7A / "assets" / "config" / "config.example.yaml", ""),
             {"label": "三月七 Wiki", "url": "https://github.com/moesnow/March7thAssistant/wiki"},
         ],
@@ -224,7 +225,7 @@ TROUBLES = [
     },
     {
         "title": "下载 / 更新失败（连不上 GitHub）",
-        "why": "国内直连 GitHub 经常断，换个下载源或者走本机代理。",
+        "why": "GitHub 下载中断时，可在工具页测速并调整下载源顺序，不需要启动本机代理。",
         "items": [
             {"label": "打开『工具』页（换下载源、测速）", "page": "tools"},
             {"label": "OneDragon 的 Github 访问指南", "url": "https://one-dragon.com/other/zh/visit_github.html"},

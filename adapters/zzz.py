@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # 能 import 到项目根的模块
 import win_guard      # noqa: E402  游戏窗口兜底（16:9 检查/纠正）
 import game_proc      # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
+from game_network import game_env
 import display_mode   # noqa: E402  注册表显示设置（两套键）
 from adapters.onedragon_safe_runner import LOGIN_STOP_MARK  # noqa: E402
 try:
@@ -406,13 +407,8 @@ class ZZZAdapter:
                 raise RuntimeError("绝区零显示设置暂时无法安全备份，已保留现有设置")
             self._display_prepared = True
             swap_display_profile(self.cfg, "windowed")
-        env = os.environ.copy()
+        env = game_env()
         env["PYTHONIOENCODING"] = "utf-8"
-        # 可选：HOYO_PROXY / 配置里的 proxy 才注入代理（默认不设）
-        proxy = (os.environ.get("HOYO_PROXY") or self.cfg.get("proxy") or "").strip()
-        if proxy:
-            env["HTTP_PROXY"] = proxy
-            env["HTTPS_PROXY"] = proxy
         args = self._command()
         # The child runner routes a detected password prompt to the shared
         # single-attempt helper, then resumes this same engine/game instance.
@@ -513,12 +509,8 @@ class ZZZAdapter:
         if remaining <= 0:
             log.error("[zzz] 总运行时限已用完，不再启动重试")
             return False
-        env = os.environ.copy()
+        env = game_env()
         env["PYTHONIOENCODING"] = "utf-8"
-        proxy = (os.environ.get("HOYO_PROXY") or self.cfg.get("proxy") or "").strip()
-        if proxy:
-            env["HTTP_PROXY"] = proxy
-            env["HTTPS_PROXY"] = proxy
         self._spawn(env, self._command())
         if not self._wait_once(max(1, math.ceil(remaining))):
             return False

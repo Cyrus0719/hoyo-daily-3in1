@@ -23,7 +23,7 @@ scheduler:
 #   bettergi_dir: "tools/BetterGI/BetterGI"
 #   march7th_dir: "tools/March7thAssistant"
 #   one_dragon_dir: "OneDragon-ref"
-# proxy: "http://127.0.0.1:7890"         # 可选：下载更新 / 引擎联网走代理
+# 默认不需要代理。下载源在配置中心的「工具」页单独设置，不会传给游戏。
 
 games:
   genshin:

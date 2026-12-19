@@ -31,7 +31,7 @@ TOOLS = {
         # 优先 .7z：官方 full.7z 453MB，full.zip 686MB —— 少下 230MB，还更快
         "match": "March7thAssistant_full", "ext": [".7z", ".zip"],
         "target": "tools/March7thAssistant",
-        "preserve": ["config.yaml", "config", "logs"],
+        "preserve": ["userdata", "config.yaml", "config", "logs"],
         "exe": "tools/March7thAssistant/March7th Assistant.exe",
         "desc": "崩铁 · March7thAssistant（完整包）",
     },
@@ -58,10 +58,9 @@ SOURCES = {
     "direct": {"name": "GitHub 直连", "kind": "direct", "note": "官方地址；国内经常被卡住或断流"},
     "ghproxy": {"name": "gh-proxy.com 国内镜像", "kind": "mirror",
                 "prefix": "https://gh-proxy.com/", "note": "国内可直连，实测比直连快"},
-    "local": {"name": "本机代理（127.0.0.1:7897）", "kind": "proxy",
-              "proxy": "http://127.0.0.1:7897", "note": "需要你自己开着 Clash / v2ray 一类的代理"},
+    "local": {"name": "已配置的下载代理", "kind": "proxy", "note": "只用于下载，不传给游戏"},
 }
-_DEFAULT_ORDER = ["direct", "ghproxy", "local"]
+_DEFAULT_ORDER = ["direct", "ghproxy"]
 _SRC_FILE = BASE / "config" / "download_sources.json"
 
 
@@ -73,10 +72,14 @@ def _source_config():
     return data if isinstance(data, dict) else {}
 
 
+def _available_sources(extra, proxy):
+    return _DEFAULT_ORDER + (["local"] if proxy else []) + ["extra%d" % i for i in range(len(extra))]
+
+
 def _read_sources():
     data = _source_config()
     extra = [str(m).strip() for m in (data.get("extra_mirrors") or []) if str(m).strip()]
-    available = list(_DEFAULT_ORDER) + ["extra%d" % i for i in range(len(extra))]
+    available = _available_sources(extra, data.get("proxy"))
     order = list(dict.fromkeys(s for s in (data.get("order") or []) if s in available))
     for s in available:
         if s not in order:
@@ -107,14 +110,14 @@ def save_sources(order=None, extra_mirrors=None, proxy=""):
     cur_order, cur_extra = _read_sources()
     if extra_mirrors is not None:
         cur_extra = [str(m).strip() for m in extra_mirrors if str(m).strip()]
-    available = list(_DEFAULT_ORDER) + ["extra%d" % i for i in range(len(cur_extra))]
+    saved_proxy = proxy or _source_config().get("proxy") or ""
+    available = _available_sources(cur_extra, saved_proxy)
     cur_order = list(dict.fromkeys(s for s in (order if order is not None else cur_order) if s in available))
     for s in available:
         if s not in cur_order:
             cur_order.append(s)
     _SRC_FILE.parent.mkdir(parents=True, exist_ok=True)
     data = {"order": cur_order, "extra_mirrors": cur_extra}
-    saved_proxy = proxy or _source_config().get("proxy") or ""
     if saved_proxy:
         data["proxy"] = saved_proxy
     _SRC_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -146,10 +149,9 @@ def _log(msg):
 
 
 def _opener(proxy: str):
-    handlers = [_SafeRedirect()]
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    return urllib.request.build_opener(*handlers)
+    # Omitting ProxyHandler would silently reinstate environment/Windows proxies.
+    routes = {"http": proxy, "https": proxy} if proxy else {}
+    return urllib.request.build_opener(_SafeRedirect(), urllib.request.ProxyHandler(routes))
 
 
 def _headers(url: str, token: str = ""):
@@ -184,7 +186,7 @@ def _api_json(url: str, token: str = "", proxy: str = ""):
         u, p = _url_for(sid, url)
         try:
             req = urllib.request.Request(u, headers=_headers(u, token))
-            with _opener(p or proxy).open(req, timeout=45) as r:
+            with _opener(p or proxy).open(req, timeout=12) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception as e:  # noqa: BLE001
             errs.append("%s：%s" % (SOURCES.get(sid, {}).get("name", sid), str(e)[:60]))
@@ -233,6 +235,7 @@ def _download_one(url: str, dest: Path, proxy: str = "", token: str = ""):
         expected = int(r.headers.get("Content-Length") or 0)
         total = expected + done
         received = 0
+        STATE["phase"] = "正在下载"
         with open(part, mode) as f:
             while True:
                 chunk = r.read(1024 * 512)
@@ -244,6 +247,8 @@ def _download_one(url: str, dest: Path, proxy: str = "", token: str = ""):
                 if total:
                     STATE["percent"] = int(done * 100 / total)
                     STATE["phase"] = "下载中 %d%%（%.0f/%.0f MB）" % (STATE["percent"], done/1048576, total/1048576)
+                else:
+                    STATE["phase"] = "下载中（已接收 %.1f MB）" % (done / 1048576)
         if expected and received != expected:
             raise RuntimeError("下载不完整：预期 %d 字节，实际收到 %d 字节" % (expected, received))
     part.replace(dest)
@@ -279,6 +284,7 @@ def download_any(url: str, dest: Path, token: str = "", order=None, proxy: str =
     for sid in order:
         u, p = _url_for(sid, url)
         name = SOURCES.get(sid, {}).get("name", sid)
+        STATE.update(phase="正在连接 " + name, percent=0)
         _log("尝试下载源：%s" % name)
         try:
             _download_one(u, dest, p or proxy, token)
@@ -661,6 +667,7 @@ def install_one(key: str, proxy: str = "", token: str = ""):
     info = TOOLS[key]
     if tool_running(key):
         raise RuntimeError("工具正在运行，请先退出后再更新")
+    STATE["phase"] = "正在查询官方发布包"
     name, url, size = latest_asset(info["repo"], info["match"], info["ext"], proxy, token,
                                   tag=info.get("tag", ""))
     _log("找到 %s（%.0f MB）" % (name, size / 1048576))
@@ -688,8 +695,11 @@ def install_one(key: str, proxy: str = "", token: str = ""):
             prepare_onedragon(staged)
         if tool_running(key):
             raise RuntimeError("工具已在准备期间启动，请退出后重试；现有安装未修改")
-    extract(archive, BASE / info["target"], preserve=info.get("preserve", ()),
-            expected=expected, prepare=prepare_stage)
+    try:
+        extract(archive, BASE / info["target"], preserve=info.get("preserve", ()),
+                expected=expected, prepare=prepare_stage)
+    except PermissionError as exc:
+        raise RuntimeError("无权备份配置或替换工具，请退出工具，并用与原安装相同的权限打开配置中心后重试") from exc
     _READINESS_CACHE.pop(str((BASE / info["target"]).resolve()), None)
     try:  # 记下这次装的是哪个 release，下次好比对（上游自己不一定写版本号）
         if selected_tag:

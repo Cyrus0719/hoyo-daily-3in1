@@ -39,6 +39,7 @@ BETTERGI_DIR = Path(os.environ.get("HOYO_BETTERGI_DIR") or (BASE / "tools" / "Be
 sys.path.insert(0, str(BASE))   # 能 import 到项目根的模块
 import win_guard   # noqa: E402  游戏窗口兜底（16:9 检查/纠正）
 import game_proc   # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
+from game_network import game_env, GameNetworkError, NETWORK_MESSAGE
 try:
     import login_helper   # noqa: E402  掉登录时自动用账号密码登录（绝不用验证码）
 except Exception as _login_err:   # noqa: BLE001  依赖缺失不该拖垮整个适配器
@@ -87,7 +88,7 @@ def _launch(exe: Path, args: str, cwd: Path):
     返回 Popen（只有管理员直启才有）；调用方拿它取退出码 —— 早退时退出码能区分
     "被系统杀掉/崩掉" 和 "引擎自己决定收工"（2026-11-13 起记录，以前什么都没留下）。"""
     if _is_admin():
-        proc = subprocess.Popen([str(exe), *shlex.split(args, posix=False)], cwd=str(cwd))
+        proc = subprocess.Popen([str(exe), *shlex.split(args, posix=False)], cwd=str(cwd), env=game_env())
         log.info("[BetterGI] 管理员上下文中直接启动（无 UAC）")
         return proc
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", str(exe), args, str(cwd), 1)
@@ -819,6 +820,8 @@ class BetterGIAdapter:
             "genshin", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
             timeout_s=remaining)
         if not ok:
+            if message == NETWORK_MESSAGE:
+                raise GameNetworkError(message)
             raise RuntimeError("原神会话准备未完成：%s" % message)
         self._session_prepared = True
         log.info("[BetterGI] %s；保留同一游戏实例交给引擎", message)

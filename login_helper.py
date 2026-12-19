@@ -41,6 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import win_guard  # noqa: E402
+from game_network import game_env, NETWORK_MESSAGE
 
 log = logging.getLogger("auto_daily")
 
@@ -1127,10 +1128,41 @@ def _session_evidence(boxes) -> str:
     return ""
 
 
+def _blessing_visible(boxes):
+    return "空月祝福" in "".join(_txt(b) for b in boxes if b.get("score", 0) >= .5)
+
+
+def _blessing_button(boxes):
+    # A UID is also visible behind the reward. Never click a purchase, renewal,
+    # unlabelled background, or a login/verification dialog.
+    if (not _has_uid(boxes) or is_login_screen(boxes) or _has_error(boxes) or _risk_reason(boxes)
+            or _pick(boxes, ("购买", "续费", "支付", "充值", "验证码", "协议", "确认购买"))):
+        return None
+    return next((b for b in boxes if b.get("score", 0) >= .8
+                 and _txt(b) in ("点击领取今日空月祝福奖励", "点击领取今日空月祝福")
+                 and all(k in b for k in ("x1", "x2", "y1", "y2"))), None)
+
+
+def _session_click(hwnd, button, game, deadline, label):
+    rect = _client_rect(hwnd)
+    if not rect or automation_block_reason(game) or _remaining(deadline) <= 0:
+        return False
+    x, y = _center(button)
+    if not (0 <= x < rect[2] and 0 <= y < rect[3]):
+        return False
+    _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = game, deadline
+    _ATTEMPT_CONTEXT.session_navigation = True
+    try:
+        return _click_window(hwnd, rect[0] + x, rect[1] + y, label=label)
+    finally:
+        _ATTEMPT_CONTEXT.session_navigation = False
+        _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = "", None
+
+
 def _world_evidence(boxes, game: str) -> bool:
     """Evidence the task engine can take over an authenticated game or menu."""
     evidence = _session_evidence(boxes)
-    if not evidence:
+    if not evidence or (game == "genshin" and _blessing_visible(boxes)):
         return False
     texts = [_txt(box) for box in boxes if isinstance(box, dict) and box.get("score", 0) >= 0.5]
     joined = " ".join(texts)
@@ -1174,7 +1206,7 @@ def _entry_button(boxes):
 
 def _network_error(boxes) -> str:
     if _pick(boxes, ("网络异常", "网络连接异常", "网络连接失败", "网络错误", "网络请求超时")):
-        return "游戏提示网络连接异常，已停止登录处理；请检查网络或本机代理，没有追加密码提交。"
+        return NETWORK_MESSAGE
     return ""
 
 
@@ -1760,7 +1792,7 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
         if automation_block_reason(game):
             return False, automation_block_reason(game)
         try:
-            subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL,
+            subprocess.Popen(command, cwd=str(cwd) if cwd else None, stdin=subprocess.DEVNULL, env=game_env(),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as error:
             return False, "游戏启动失败（%s）" % type(error).__name__
@@ -1772,6 +1804,10 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
     clean = 0
     world_clean = 0
     login_since = None
+    last_form = None
+    blessing_since = None
+    blessing_frames = 0
+    blessing_clicked = False
     login_tried = False
     entry_clicks = 0
     last_entry_click = -100.0
@@ -1785,17 +1821,18 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             shot = SHOT_DIR / ("%s_session_probe.png" % game)
             if not _grab(hwnd, shot):
                 clean = world_clean = 0
+                blessing_frames = 0
                 # Unity can replace its initial warning/splash window. A stale
                 # HWND must never hold the whole daily run at the first frame.
                 replacement, rect = _wait_usable_window(exe, timeout_s=min(2, _remaining(deadline)))
                 if replacement and rect:
                     if replacement != hwnd:
                         log.info("[session] %s 游戏窗口已更换，重新绑定后继续检查", game)
-                        login_since = None
+                        login_since = last_form = None
                     hwnd = replacement
                 elif not game_proc.running(exe):
                     if sdk_needs_password(game):
-                        return False, "游戏已退出：已进入登录界面后自行关闭（本地登录记录已失效）；请到官方启动器手动登录一次。没有重新拉起游戏或追加登录"
+                        return False, "游戏已退出，SDK 日志中有登录页记录，未确认登录结果。没有重新拉起游戏或追加登录"
                     return False, "游戏已退出，已结束启动准备；没有重新拉起游戏或追加登录"
                 if time.monotonic() - last_progress >= 15:
                     last_progress = time.monotonic()
@@ -1810,6 +1847,23 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             network = _network_error(boxes)
             if network:
                 return False, network
+            if game == "genshin" and _blessing_visible(boxes):
+                clean = world_clean = 0
+                login_since = last_form = None
+                if blessing_since is None:
+                    blessing_since = time.monotonic()
+                button = _blessing_button(boxes)
+                blessing_frames = blessing_frames + 1 if button else 0
+                if not blessing_clicked and blessing_frames >= 2:
+                    if not _session_click(hwnd, button, game, deadline, "领取今日空月祝福"):
+                        return False, "未能安全点击空月祝福奖励，请检查游戏前台窗口"
+                    blessing_clicked = True
+                    log.info("[session] 已点击今日空月祝福领取提示，等待奖励画面退出")
+                if time.monotonic() - blessing_since >= 30:
+                    return False, "空月祝福页面未消失，已停止接管，请在游戏中确认奖励"
+                time.sleep(min(2, _remaining(deadline)))
+                continue
+            blessing_frames = 0
             world_clean = world_clean + 1 if _world_evidence(boxes, game) else 0
             if world_clean >= 3:
                 log.info("[session] %s 已连续确认现有登录会话，交给自动工具继续处理游戏与菜单", game)
@@ -1819,29 +1873,23 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
             if clean >= 3 and button is not None and entry_clicks < 2 and time.monotonic() - last_entry_click >= 10:
                 # This is a confirmed authenticated title page, not a password
                 # form. These two bounded game-entry clicks never resubmit it.
-                if automation_block_reason(game):
-                    return False, automation_block_reason(game)
-                rect = _client_rect(hwnd)
-                if rect:
-                    _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = game, deadline
-                    _ATTEMPT_CONTEXT.session_navigation = True
-                    try:
-                        x, y = _center(button)
-                        if _click_window(hwnd, rect[0] + x, rect[1] + y, label="进入游戏主界面"):
-                            entry_clicks += 1
-                            last_entry_click = time.monotonic()
-                            clean = 0
-                    finally:
-                        _ATTEMPT_CONTEXT.session_navigation = False
-                        _ATTEMPT_CONTEXT.game, _ATTEMPT_CONTEXT.deadline = "", None
+                if _session_click(hwnd, button, game, deadline, "进入游戏主界面"):
+                    entry_clicks += 1
+                    last_entry_click = time.monotonic()
+                    clean = 0
             if is_login_screen(boxes):
-                if login_since is None:
-                    login_since = time.monotonic()
-                if time.monotonic() - login_since >= 20:
+                now = time.monotonic()
+                if last_form is None or now - last_form > 8:
+                    login_since = now
+                last_form = now
+                if now - login_since >= 20:
                     if not password_login_allowed(game):
                         return False, "已有登录未能恢复；未启用自动密码登录，请在官方游戏内手动登录一次"
                     if login_tried:
                         return False, "登录表单再次出现，已停止（不会追加密码提交）"
+                    scope, _until, cooldown = _budget_status(game)
+                    if scope:
+                        return False, cooldown
                     account, password = get_account(game)
                     if not account:
                         return False, "尚未配置这款游戏的完整账号密码"
@@ -1850,18 +1898,20 @@ def ensure_session(game: str, exe: str, launch_cmd=None, cwd=None,
                                             window_wait_s=min(120, _remaining(deadline)), deadline=deadline)
                     if ok:
                         login_tried = True
-                        login_since = None
+                        login_since = last_form = None
                         clean = 0
                     elif _login_form_not_ready(message) and _remaining(deadline) > 5:
                         # 2026-12-15：登录弹窗还在淡入/网页样式没加载完，OCR 读不到
                         # 密码框。此时没有输入或提交任何东西，等下一帧再试，不要立刻判死。
                         log.warning("[login] %s 登录界面还没渲染好（%s），继续等待画面加载…", game, message)
-                        login_since = time.monotonic()
+                        login_since = last_form = time.monotonic()
                     else:
                         login_tried = True
                         return False, message
-            elif boxes:
-                login_since = None
+            elif clean or _has_error(boxes) or (last_form is not None and time.monotonic() - last_form > 8):
+                # A single OCR miss must not indefinitely postpone the fallback.
+                # An authenticated screen or a real error invalidates it immediately.
+                login_since = last_form = None
             if time.monotonic() - last_progress >= 15:
                 last_progress = time.monotonic()
                 state = "等待已有会话进入游戏" if clean else ("等待登录界面处理" if login_since is not None else "等待启动提示或画面识别")

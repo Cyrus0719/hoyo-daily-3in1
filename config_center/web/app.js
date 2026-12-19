@@ -1044,7 +1044,7 @@
     if (!last) return badge('还没跑过', 'dim');
     if (last.status === 'blocked') return badge('已阻止运行', 'warn');
     if (last.status === 'busy') return badge('游戏已打开，本轮跳过', 'warn');
-    if (last.status === 'network') return badge('网络未就绪，未启动', 'warn');
+    if (last.status === 'network') return badge('网络未就绪', 'warn');
     if (last.status === 'skip') return badge('已跳过', 'dim');
     return badge(last.ok ? '成功' : '失败', last.ok ? 'ok' : 'err');
   }
@@ -2164,7 +2164,7 @@
       ((u && u.tools) || []).forEach(function (r) { up[r.key] = r; });
     } catch (e) { /* 忽略 */ }
     var c = card('三个上游程序', '从官方 GitHub Release 下载（只用官方发布包，不复制别人的代码）。' +
-      'BetterGI 自己也开着自动更新；这里显示本地已装版本、上游最新版本，以及有没有新版。');
+      '更新前会备份用户配置。下载完成后会重新检查本地版本。');
     var upBar = el('div', 'btnrow');
     upBar.appendChild(el('button', 'btn sm', '检查更新'));
     upBar.lastChild.type = 'button';
@@ -2187,7 +2187,9 @@
       var readiness = toolReadiness(x);
       var box = el('div', 'stat');
       box.appendChild(el('div', 'k', x.game + ' · ' + x.label));
-      var ur = up[x.key] || {};
+      var ur = x.latest || x.check_error
+        ? {installed: x.version, latest: x.latest, has_update: x.has_update, error: x.check_error}
+        : (up[x.key] || {});
       var line = el('div', 'mt8');
       line.appendChild(badge(readiness.ready ? '已就绪' : (x.installed ? '待完成环境' : '未安装'), readiness.ready ? 'ok' : 'warn'));
       if (ur.has_update === true) line.appendChild(badge(' 有新版 ' + (ur.latest || ''), 'warn'));
@@ -2229,8 +2231,7 @@
       var info = src.sources;
       var sd = (info && info.sources) ? info
         : { order: (info && info.order) || [], sources: [], extra_mirrors: (info && info.extra_mirrors) || [] };
-      var sc = card('下载源', '按顺序自动换源：第一个失败或太慢就走下一个。国内社区常用镜像加快，' +
-        '有梯子的话「本机代理」通常最快。');
+      var sc = card('下载源', '按顺序尝试，连接失败后自动换源。直连不会使用系统代理，下载源设置只影响更新。');
       var order = sd.order.slice();
       var srcHolder = el('div');
       var speed = {};
@@ -2310,8 +2311,7 @@
       };
       exb.appendChild(exSave);
       sc.appendChild(exb);
-      sc.appendChild(hint('「更新三月七失败」八成是直连被卡：先点测速，把能跑的那个源拖到第一位再更新。' +
-        '官方 full.7z 是 453MB（比 full.zip 少 230MB），程序已经优先选 .7z。'));
+      sc.appendChild(hint('下载慢时可先测速，再把可用的下载源移到第一位。三月七更新会保留 userdata 中的配置、日志和工作流。'));
       v.appendChild(sc);
     }
 

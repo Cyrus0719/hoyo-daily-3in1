@@ -31,14 +31,16 @@ BASE = Path(__file__).resolve().parent.parent          # 项目根目录
 sys.path.insert(0, str(BASE))                          # 能 import 到项目根的模块
 import win_guard   # noqa: E402  游戏窗口兜底（16:9 检查/纠正）
 import game_proc   # noqa: E402  温和关闭游戏进程（先礼后兵，见 game_proc.py 顶部说明）
+import march_paths
+from game_network import game_env, GameNetworkError, NETWORK_MESSAGE
 try:
     import login_helper   # noqa: E402  掉登录时自动用账号密码登录（绝不用验证码）
 except Exception as _login_err:   # noqa: BLE001  依赖缺失不该拖垮整个适配器
     login_helper = None
     logging.getLogger(__name__).warning("[login] 登录兜底不可用: %s", _login_err)
 # 部署后路径（下载解压 March7thAssistant_full.zip 到此）；可用 HOYO_MARCH7TH_DIR 覆盖
-M7A_DIR = Path(os.environ.get("HOYO_MARCH7TH_DIR") or (BASE / "tools" / "March7thAssistant"))
-CONFIG_FILE = M7A_DIR / "config.yaml"   # 运行时配置在包根目录（首次运行自动从 example 生成）
+M7A_DIR = march_paths.install_dir(BASE)
+CONFIG_FILE = M7A_DIR / "config.yaml"   # 旧版位置，新版在 userdata 下
 EXE = M7A_DIR / "March7th Assistant.exe"
 
 # 副本类型 -> 默认实例名（游戏内准确名称，可与配置的 mission_name 覆盖）
@@ -69,50 +71,50 @@ M7A_FATAL_HINT = "需要你【手动打开一次崩铁并登录】（登录后�
 
 
 def _log_files():
+    return march_paths.log_files(M7A_DIR)
+
+
+def _size(path):
     try:
-        return sorted((M7A_DIR / "logs").glob("*.log"),
-                      key=lambda p: p.stat().st_mtime, reverse=True)
-    except Exception:
-        return []
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _log_baseline() -> dict:
     """记下"本次启动时"最新日志的名字与大小，后面只看新增的部分（昨天/上一次的报错不能算今天）。"""
-    files = _log_files()
-    if not files:
-        return {"name": "", "size": 0}
-    try:
-        return {"name": files[0].name, "size": files[0].stat().st_size}
-    except Exception:
-        return {"name": "", "size": 0}
+    return {"offsets": {p: _size(p) for p in [*_log_files(), M7A_CONSOLE]}}
 
 
-def _log_size() -> int:
+def _log_size():
+    """Either stream is evidence of progress, including after midnight."""
     files = _log_files()
-    if not files:
-        return 0
+    return (files[0], _size(files[0]), _size(M7A_CONSOLE)) if files else (None, 0, _size(M7A_CONSOLE))
+
+
+def _tail_since(f, base):
     try:
-        return files[0].stat().st_size
-    except Exception:
-        return 0
+        with f.open("rb") as fp:
+            offset = (base or {}).get("offsets", {}).get(f, 0)
+            if (base or {}).get("name") == f.name:
+                offset = int(base.get("size") or 0)
+            size = os.fstat(fp.fileno()).st_size
+            fp.seek(max(0, offset if offset <= size else 0, size - 1_000_000))
+            return fp.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def _log_text_after(base: dict) -> str:
-    """取最新日志里"基线之后"的新增文本（跨文件就整份读）。"""
+    """Don't count the same screenshot failure twice when stdout mirrors the log."""
     files = _log_files()
-    if not files:
-        return ""
-    f = files[0]
-    try:
-        with f.open("rb") as fp:
-            if base and base.get("name") == f.name:
-                offset = max(0, int(base.get("size") or 0))
-                # Truncation/rotation starts a new stream, even with the same filename.
-                fp.seek(offset if offset <= f.stat().st_size else 0)
-            text = fp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return ""
-    return text
+    primary = _tail_since(files[0], base) if files else ""
+    console = _tail_since(M7A_CONSOLE, base) if "offsets" in (base or {}) else ""
+    if _fatal_hit(console):
+        return console
+    if _fatal_hit(primary):
+        return primary
+    return console if M7A_DONE_PATTERN.search(console) else primary or console
 
 
 def _fatal_hit(text: str) -> str:
@@ -161,46 +163,43 @@ def _pids(name: str):
     return None
 
 
-def _scan_today_log() -> None:
+def _scan_today_log(text) -> None:
     """把"本次没干完"的痕迹写进 daily.log：开拓力起止 + 未完成/跳过特征。"""
-    try:
-        files = sorted((M7A_DIR / "logs").glob("*.log"),
-                       key=lambda p: p.stat().st_mtime, reverse=True)
-    except Exception:
-        return
-    if not files:
-        return
-    f = files[0]
-    try:
-        text = f.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
+    if not text:
         return
     nums = re.findall(r"开拓力[:：]\s*(\d+)/300", text)
     if nums:
-        log.info("[March7th] 开拓力: %s → %s/300（日志 %s，%d 处读数）",
-                 nums[0], nums[-1], f.name, len(nums))
+        log.info("[March7th] 开拓力: %s → %s/300（本轮 %d 处读数）",
+                 nums[0], nums[-1], len(nums))
     hits = {p: text.count(p) for p in M7A_SOFT_PATTERNS if p in text}
     if not hits:
         log.info("[March7th] 日志检查通过：无未完成/跳过特征")
         return
-    log.warning("[March7th] 日志有未完成/跳过特征（可能少刷了）: %s —— 日志 %s", hits, f.name)
+    log.warning("[March7th] 日志有未完成/跳过特征（可能少刷了）: %s", hits)
     if "每日实训未完成" in hits:
         log.error("[March7th] 每日实训没满 500 分，今天的实训奖励领不到（看日志『今日实训』明细）")
 
 
 def write_config(cfg: dict, targets: list, game_path: str) -> None:
     """写 March7th 配置（关键项），不动其他用户设置。"""
-    import yaml
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    from config_center import registry
+    path = march_paths.config_path(CONFIG_FILE.parent)
+    meta = {"fmt": "yaml"}
     data = {}
-    if CONFIG_FILE.exists():
+    try:
+        original = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        original = None
+    if original is not None:
         try:
-            data = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
-            data = {k: v for k, v in data.items() if k is not None}
+            data = registry._load(meta, original)
         except Exception as e:
             raise ValueError("三月七配置无法解析，已保留原文件，请在配置中心修复") from e
         if not isinstance(data, dict):
             raise ValueError("三月七配置必须为映射，已保留原文件")
+    # Preserve edits made on the native pages. Only seed missing options.
+    from copy import deepcopy
+    before = deepcopy(data)
 
     # 游戏路径（用户 F 盘桌面客户端）
     data["game_path"] = game_path
@@ -216,10 +215,11 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
         name = t.get("mission_name") or DEFAULT_INSTANCE_NAMES.get(typ, "无")
         runs = int(t.get("runs", 0))  # 0 = 自动按开拓力计算直至清空
         plan.append([typ, name, runs])
-    data["power_enable"] = True
-    data["power_plan"] = plan
-    data["power_plan_keep"] = False
-    if plan:
+    data.setdefault("power_enable", True)
+    if not data.get("power_plan") and plan:
+        data["power_plan"] = plan
+    data.setdefault("power_plan_keep", False)
+    if plan and not before.get("power_plan"):
         data["instance_type"] = plan[0][0]
         names = data.setdefault("instance_names", {})
         names[plan[0][0]] = plan[0][1]
@@ -228,14 +228,9 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
     data.setdefault("echo_of_war_enable", False)
 
     # 每日实训 + 奖励
-    data["daily_enable"] = True
-    data["daily_material_enable"] = True
-    data["reward_enable"] = True
-    data["reward_dispatch_enable"] = True   # 委托奖励
-    data["reward_mail_enable"] = True
-    data["reward_quest_enable"] = True      # 每日实训奖励
-    data["reward_srpass_enable"] = True     # 无名勋礼奖励
-    data["activity_dailycheckin_enable"] = True
+    for key in ("daily_enable", "daily_material_enable", "reward_enable", "reward_dispatch_enable",
+                "reward_mail_enable", "reward_quest_enable", "reward_srpass_enable", "activity_dailycheckin_enable"):
+        data.setdefault(key, True)
 
     # 完成后动作：Exit=任务完成后退出程序（配合总控轮询进程退出）
     data["after_finish"] = "Exit"
@@ -246,8 +241,10 @@ def write_config(cfg: dict, targets: list, game_path: str) -> None:
     data["check_update"] = False
     data["pause_after_success"] = False
 
-    CONFIG_FILE.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-                           encoding="utf-8")
+    if before != data:
+        text = registry._dump(meta, data)
+        registry._load(meta, text)
+        registry._write_atomic(path, text)
 
 
 def kill_game_if_running(game_path: str = "") -> bool:
@@ -320,6 +317,8 @@ class StarRailAdapter:
             "starrail", Path(path).name, launch_cmd=[path], cwd=Path(path).parent,
             timeout_s=remaining)
         if not ok:
+            if message == NETWORK_MESSAGE:
+                raise GameNetworkError(message)
             raise RuntimeError("崩铁会话准备未完成：%s" % message)
         self._session_prepared = True
         log.info("[March7th] %s；保留同一游戏实例交给引擎", message)
@@ -349,7 +348,7 @@ class StarRailAdapter:
         if self._is_admin():
             # CREATE_NO_WINDOW：别弹黑窗口（GUI 程序本来也不该有控制台，
             # 但 2026-11-09 的绝区零就是被"冒出来的控制台被关掉"以 0xC000013A 打死的，统一处理）
-            self.proc = subprocess.Popen([str(EXE), "main"], cwd=str(M7A_DIR),
+            self.proc = subprocess.Popen([str(EXE), "main"], cwd=str(M7A_DIR), env=game_env(),
                                          stdout=fh, stderr=subprocess.STDOUT,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             log.info("[March7th] 管理员上下文中直接启动（无 UAC）")
@@ -465,7 +464,7 @@ class StarRailAdapter:
                           "（不再干等超时，免得把后面的游戏挤掉）", hit)
                 if "登录过期" in hit:
                     log.error("[March7th] %s", M7A_FATAL_HINT)
-                _scan_today_log()
+                _scan_today_log(_log_text_after(self._base))
                 self._kill_engine()
                 return False, "fatal"
             size = _log_size()
@@ -475,7 +474,7 @@ class StarRailAdapter:
             elif time.time() - last_progress > stall_s:
                 log.error("[March7th] 日志已 %.0f 分钟没有增长，引擎卡死 —— 结束它并判失败",
                           (time.time() - last_progress) / 60)
-                _scan_today_log()
+                _scan_today_log(_log_text_after(self._base))
                 self.stop()
                 return False, "stall"
             time.sleep(3 if (time.time() - t_begin) < 300 else 10)
@@ -495,7 +494,7 @@ class StarRailAdapter:
         has_done = bool(M7A_DONE_PATTERN.search(text))
         log.info("[March7th] 引擎进程已退出（退出码 %s，本趟 %.0f 秒，日志 %d 字）",
                  rc, elapsed, len(text))
-        _scan_today_log()   # 进程退出 ≠ 干完了：把"没干完"的痕迹写进 daily.log
+        _scan_today_log(text)
         # ★ 2026-11-26：先看是不是被致命错误逼退的。当天日志里出现 3 次「游戏终止」，
         #   旧逻辑把「游戏终止」当完成痕迹 → 139 秒的崩溃被记成 ok=True。
         hit = _fatal_hit(text)

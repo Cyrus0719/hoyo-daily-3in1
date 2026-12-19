@@ -453,7 +453,7 @@ class ZZZRegressionTests(unittest.TestCase):
             project = root / "hoyo"
             (project / "adapters").mkdir(parents=True)
             source = zzz.SAFE_RUNNER.resolve().parents[1]
-            for module in ("login_helper.py", "win_guard.py", "game_proc.py", "instance_lock.py", "ocr_helper.py", "sdk_session.py"):
+            for module in ("login_helper.py", "game_network.py", "win_guard.py", "game_proc.py", "instance_lock.py", "ocr_helper.py", "sdk_session.py"):
                 (project / module).write_bytes((source / module).read_bytes())
             runner = project / "adapters" / "onedragon_safe_runner.py"
             runner.write_bytes(zzz.SAFE_RUNNER.read_bytes())

@@ -45,6 +45,7 @@ class SessionHandoffRegressionTests(unittest.TestCase):
             "start_sdk_observation": Mock(),
             "automation_block_reason": Mock(return_value=""),
             "password_login_allowed": Mock(return_value=False),
+            "_budget_status": Mock(return_value=("", 0, "")),
             "_ocr_ready": Mock(return_value=True),
             "Ocr": Mock(return_value=self.ocr),
             "_wait_usable_window": Mock(return_value=(1, (0, 0, 1920, 1080))),
@@ -143,12 +144,85 @@ class SessionHandoffRegressionTests(unittest.TestCase):
         helper.get_account.assert_not_called()
         helper.try_login.assert_not_called()
 
-    def test_game_launch_inherits_environment_without_rewriting_proxy_settings(self):
-        with patch.object(helper, "_wait_usable_window", return_value=(None, None)):
+    def test_launch_ignores_stale_loopback_proxy_without_changing_parent(self):
+        import os
+        stale = "http://127.0.0.1:12345"
+        with patch.dict(os.environ, {"HTTPS_PROXY": stale, "ALL_PROXY": "socks5://localhost:12345",
+                                     "NO_PROXY": "internal.test", "HOYO_PROXY": stale}), \
+                patch.object(helper, "_wait_usable_window", return_value=(None, None)):
             for game in ("genshin", "starrail"):
                 with self.subTest(game=game):
                     helper.ensure_session(game, "synthetic.exe", launch_cmd=["synthetic.exe"], timeout_s=20)
-                    self.assertNotIn("env", helper.subprocess.Popen.call_args.kwargs)
+                    env = helper.subprocess.Popen.call_args.kwargs["env"]
+                    for key in ("HTTPS_PROXY", "ALL_PROXY", "HOYO_PROXY"):
+                        self.assertNotIn(key, env)
+                    self.assertIn("internal.test", env["NO_PROXY"])
+                    self.assertIn("passport-api.mihoyo.com", env["NO_PROXY"])
+                    self.assertEqual(os.environ["HTTPS_PROXY"], stale)
+        helper.get_account.assert_not_called()
+        helper.try_login.assert_not_called()
+
+    def test_blessing_with_uid_requires_collection_before_world_handoff(self):
+        uid = {"text": "UID:111111111", "score": 1}
+        overlay = [{"text": "点击领取今日空月祝福奖励", "score": .99,
+                    "x1": 768, "x2": 1152, "y1": 832, "y2": 864}, uid]
+        self.ocr.run.side_effect = [overlay] * 4 + [[uid]] * 3
+        ok, msg = helper.ensure_session("genshin", "synthetic.exe", ["synthetic.exe"], timeout_s=40)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.ocr.run.call_count, 7)
+        helper._click_window.assert_called_once()
+        self.assertEqual(helper._click_window.call_args.args, (1, 960, 848))
+        helper.try_login.assert_not_called()
+
+    def test_reward_store_and_wrong_game_are_never_clicked(self):
+        promotion = [{"text": "点击领取今日空月祝福奖励", "score": .99,
+                      "x1": 768, "x2": 1152, "y1": 832, "y2": 864},
+                     {"text": "UID:111111111", "score": 1},
+                     {"text": "立即购买", "score": 1}]
+        self.ocr.run.return_value = promotion
+        self.assertFalse(helper.ensure_session("genshin", "synthetic.exe", ["synthetic.exe"], timeout_s=40)[0])
+        self.ocr.run.return_value = promotion[:2]
+        helper.ensure_session("starrail", "synthetic.exe", ["synthetic.exe"], timeout_s=40)
+        helper._click_window.assert_not_called()
+        helper.try_login.assert_not_called()
+
+    def test_explicit_network_proxy_remains_available(self):
+        import os
+        proxy = "http://proxy.example.test:3128"
+        with patch.dict(os.environ, {"HTTPS_PROXY": proxy, "NO_PROXY": "internal.test"}, clear=True):
+            env = helper.game_env()
+            self.assertEqual(env["HTTPS_PROXY"], proxy)
+            self.assertEqual(env["NO_PROXY"], "internal.test")
+
+    def test_unresolved_blessing_does_not_loop_or_launch_engine(self):
+        self.ocr.run.return_value = [{"text": "点击领取今日空月祝福奖励", "score": .99,
+                                      "x1": 768, "x2": 1152, "y1": 832, "y2": 864},
+                                     {"text": "UID:111111111", "score": 1}]
+        ok, msg = helper.ensure_session("genshin", "synthetic.exe", ["synthetic.exe"], timeout_s=60)
+        self.assertFalse(ok)
+        self.assertIn("空月祝福", msg)
+        helper._click_window.assert_called_once()
+        helper.try_login.assert_not_called()
+
+    def test_confirmed_password_form_with_an_ocr_gap_gets_one_fallback(self):
+        form = [{"text": "请输入密码", "score": .99}, {"text": "进入游戏", "score": 1}]
+        self.ocr.run.side_effect = [form] * 6 + [[{"text": "提示", "score": 1}]] + [form] * 6 + [
+            [{"text": "UID:111111111", "score": 1}]] * 3
+        helper.password_login_allowed.return_value = True
+        helper.get_account.return_value = ("synthetic", "synthetic")
+        helper.try_login.return_value = (True, "已确认")
+        ok, msg = helper.ensure_session("starrail", "synthetic.exe", ["synthetic.exe"], timeout_s=40)
+        self.assertTrue(ok, msg)
+        helper.try_login.assert_called_once()
+        helper.subprocess.Popen.assert_called_once()
+
+    def test_cooldown_stops_before_opening_password_tab(self):
+        self.ocr.run.return_value = [{"text": "请输入密码", "score": 1}]
+        helper.password_login_allowed.return_value = True
+        helper._budget_status.return_value = ("game", 999, "冷却中")
+        ok, msg = helper.ensure_session("starrail", "synthetic.exe", ["synthetic.exe"], timeout_s=40)
+        self.assertFalse(ok)
+        self.assertEqual(msg, "冷却中")
         helper.get_account.assert_not_called()
         helper.try_login.assert_not_called()
 

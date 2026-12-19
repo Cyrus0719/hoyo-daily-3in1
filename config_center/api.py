@@ -22,6 +22,7 @@ from config_center import registry as R  # noqa: E402
 from config_center import options as OPT  # noqa: E402
 from config_center import guide as GUIDE  # noqa: E402
 import tools_manager as tm  # noqa: E402
+import march_paths  # noqa: E402
 import task_sched  # noqa: E402
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -85,7 +86,7 @@ _RUN_REASONS = {
     "error": "本轮发生异常，请查看总控日志。",
     "blocked": "暂停或登录保护阻止了运行，请到账号与登录页查看。",
     "busy": "游戏已经在运行，本轮已跳过；退出游戏后可在下次计划运行。",
-    "network": "本机代理尚未就绪，本轮未启动游戏或提交登录；请先启动代理，或检查已有代理设置。",
+    "network": "游戏连接服务失败，已停止自动登录。请检查网络及 Windows 是否仍指向已关闭的代理，无需为任务启动代理。",
     "skip": "本轮已按游戏开关跳过。",
 }
 _DISPLAY_BACKUP_REASON = "显示设置备份暂时无法安全处理，自动工具未启动。"
@@ -118,6 +119,8 @@ def _parse_daily_log(limit=4000):
         if "[zzz]" in line and any(marker in line for marker in (
                 "上次的显示备份尚未恢复", "显示设置无法安全备份", "显示设置暂时无法安全备份")):
             details["zzz"] = (last_ts, _DISPLAY_BACKUP_REASON)
+        if "[genshin]" in line and "空月祝福" in line and "执行异常" in line:
+            details["genshin"] = (last_ts, "空月祝福奖励页未能安全关闭，请在原神内确认奖励。")
         m2 = re.search(r"\[(\w+)\] 执行结束 ok=(True|False)", line)
         if m2 and m2.group(1) in GAME_KEYS:
             key = m2.group(1)
@@ -140,6 +143,9 @@ def _parse_daily_log(limit=4000):
                 except ValueError:
                     detail = None
             reason = detail[1] if detail and status == "error" else None
+            if status == "network" and "本机代理尚未就绪" in line:
+                reason = "旧版检测到本机代理尚未就绪，未启动游戏。新版不再等待代理。"
+                detail = (last_ts, reason)
             out[key] = _run_result(status, last_ts, reason)
             detail_times[key] = detail[0] if reason else ""
     try:
@@ -723,7 +729,7 @@ def log_get(name, lines, q):
         title, path = "BetterGI 今日日志", _newest(BASE / "tools" / "BetterGI" / "BetterGI" / "log",
                                                   "better-genshin-impact*.log")
     elif name == "starrail":
-        title, path = "三月七最新日志", _newest(BASE / "tools" / "March7thAssistant" / "logs", "*.log")
+        title, path = "三月七最新日志", march_paths.latest_log(march_paths.install_dir(BASE), BASE / "logs/m7a_console.log")
     else:
         raise ValueError("未知日志: %s" % name)
     if path is None:
@@ -738,7 +744,7 @@ def logs_list():
     for key, (title, path) in LOG_SOURCES.items():
         rows.append({"key": key, "title": title, "exists": Path(path).is_file()})
     g = _newest(BASE / "tools" / "BetterGI" / "BetterGI" / "log", "better-genshin-impact*.log")
-    s = _newest(BASE / "tools" / "March7thAssistant" / "logs", "*.log")
+    s = march_paths.latest_log(march_paths.install_dir(BASE), BASE / "logs/m7a_console.log")
     rows.append({"key": "genshin", "title": "BetterGI 日志" + ("（" + g.name[-12:-4] + "）" if g else ""),
                  "exists": bool(g)})
     rows.append({"key": "starrail", "title": "三月七日志" + ("（" + s.name + "）" if s else ""),
@@ -1036,7 +1042,8 @@ def _is_ours(port: int) -> bool:
     """8900 上跑的是不是我们自己（重复点桌面快捷方式时不该再起一个）。"""
     import urllib.request
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/instance" % port, timeout=1.5) as r:
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with local.open("http://127.0.0.1:%d/api/instance" % port, timeout=1.5) as r:
             data = json.loads(r.read().decode("utf-8"))
         return data == instance_identity()
     except Exception:  # noqa: BLE001
